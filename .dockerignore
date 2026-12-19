@@ -1,0 +1,10 @@
+.venv
+__pycache__
+*.db
+*.db-wal
+*.db-shm
+.env
+*.json.key
+keys/
+bot.log
+*.log

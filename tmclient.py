@@ -1,0 +1,390 @@
+"""Async HTTP client for the True Markets Trading API (https://api.truemarkets.co)."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from decimal import Decimal
+from typing import Any
+
+import httpx
+import websockets
+
+from tmauth import USER_AGENT, TrueMarketsAuth
+
+BASE_URL = "https://api.truemarkets.co"
+CEFI_DIRECT_URL = "https://api.truex.co"
+
+log = logging.getLogger("truemarket.client")
+
+ARENA_SYMBOLS = ["NVDAC", "TSLAC", "AAPLC", "MSFTC", "AMZNC", "GOOGLC", "METAC", "PLTRC", "MSTRC", "MUC",
+                 "SNDKC", "SPCXC", "ANTC", "AMDC", "HOODC", "SPY", "QQQ", "MSTR", "TSLA", "NVDA"]
+LOW_LIQ_SYMBOLS = {"AAPLC", "MSFTC", "AMZNC", "SNDKC", "ANTC", "AMDC", "HOODC", "SPY", "QQQ", "MSTR", "TSLA", "NVDA"}
+
+
+class TMError(Exception):
+    def __init__(self, message: str, status: int | None = None, code: str | None = None, body: Any = None):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.body = body
+
+
+class TrueMarketsClient:
+    def __init__(self, auth: TrueMarketsAuth | None = None, base_url: str = BASE_URL,
+                 shared_market: TrueMarketsClient | None = None):
+        self.base_url = base_url.rstrip("/")
+        self.auth = auth
+        self.http = httpx.AsyncClient(timeout=20, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+        if auth is not None and auth._client is None:
+            auth._client = self.http
+            auth._owns_client = False
+        self._catalog: list[dict] | None = None
+        self._catalog_at = 0.0
+        self._price_cache: dict[str, tuple[float, dict]] = {}
+        # Latest CeFi top-of-book per symbol (e.g. "TSLAC"), from the public BBO stream.
+        self._bbo: dict[str, dict] = {}
+        self._bbo_task: asyncio.Task | None = None
+        self._bbo_seen = asyncio.Event()
+        self._bbo_connected = False
+        self._lock = asyncio.Lock()
+        self._shared = shared_market
+
+    async def close(self) -> None:
+        if self._bbo_task is not None:
+            self._bbo_task.cancel()
+            try:
+                await self._bbo_task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+        await self.http.aclose()
+
+    # ---------- live CeFi top of book (public CeFi EBBO websocket) ----------
+    def start_bbo_stream(self) -> None:
+        if self._shared is not None:
+            self._shared.start_bbo_stream()
+            return
+        if self._bbo_task is None or self._bbo_task.done():
+            self._bbo_task = asyncio.create_task(self._bbo_loop(), name="tm-ebbo-stream")
+
+    async def _bbo_loop(self) -> None:
+        """Keep best bid/ask for all 20 Arena books in memory via the public CeFi EBBO websocket.
+
+        The websocket sends a full snapshot for every subscribed book right after subscribing
+        (about 100 ms), then pushes updates. The older SSE /stream/bbo feed only emitted a few
+        CeFi symbols occasionally, so books were usually missing and lookups stalled.
+        """
+        url = self.base_url.replace("https://", "wss://").replace("http://", "ws://") + "/v1/cefi/market"
+        items = [f"{s}-USDC" for s in ARENA_SYMBOLS]
+        backoff = 1.0
+        while True:
+            try:
+                async with websockets.connect(url, open_timeout=10, ping_interval=20, ping_timeout=20,
+                                              close_timeout=5, max_size=4_000_000) as ws:
+                    await ws.send(json.dumps({"type": "SUBSCRIBE_NO_AUTH", "channels": ["EBBO", "HEARTBEAT"],
+                                              "item_names": items, "timestamp": str(int(time.time()))}))
+                    log.info("CeFi EBBO websocket connected (%d books)", len(items))
+                    backoff = 1.0
+                    last_msg = time.time()
+                    while True:
+                        try:
+                            raw = await asyncio.wait_for(ws.recv(), timeout=15)
+                        except asyncio.TimeoutError:
+                            if time.time() - last_msg > 45:
+                                pong = await ws.ping()
+                                await asyncio.wait_for(pong, timeout=10)
+                                last_msg = time.time()
+                            continue
+                        last_msg = time.time()
+                        self._ingest_ebbo(raw)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning("CeFi EBBO websocket disconnected (%s: %s); reconnecting in %.0fs",
+                            type(exc).__name__, str(exc)[:120], backoff)
+            self._bbo_connected = False
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 15.0)
+
+    def _ingest_ebbo(self, raw) -> None:
+        try:
+            x = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            return
+        if not isinstance(x, dict):
+            return
+        if x.get("channel") == "WEBSOCKET":
+            if x.get("status") == "ERROR":
+                log.warning("CeFi EBBO subscription error: %s", str(x.get("message"))[:200])
+            return
+        if x.get("channel") != "EBBO" or x.get("update") not in ("SNAPSHOT", "UPDATE"):
+            return
+        d = x.get("data") or {}
+        sym = str(d.get("symbol", "")).upper().split("-")[0]
+        if not sym:
+            return
+
+        def dec(v):
+            try:
+                dd = Decimal(str(v))
+                return dd if dd > 0 else None
+            except Exception:  # noqa: BLE001
+                return None
+
+        info = d.get("info") or {}
+        self._bbo[sym] = {
+            "bid": dec((info.get("best_bid") or {}).get("price")),
+            "ask": dec((info.get("best_ask") or {}).get("price")),
+            "last_trade": dec((info.get("last_trade") or {}).get("price")),
+            "received_at": time.time(),
+            "event_timestamp": info.get("last_update"),
+        }
+        self._bbo_connected = True
+        ev, self._bbo_seen = self._bbo_seen, asyncio.Event()
+        ev.set()
+
+    def _ingest_bbo(self, payload: str) -> None:
+        """Backwards-compatible ingest for SSE-style BBO payloads."""
+        try:
+            x = json.loads(payload)
+        except json.JSONDecodeError:
+            return
+        if x.get("source") != "cefi":
+            return
+        sym = str(x.get("symbol", "")).upper().split("-")[0]
+        if not sym:
+            return
+
+        def dec(v):
+            try:
+                d = Decimal(str(v))
+                return d if d > 0 else None
+            except Exception:  # noqa: BLE001
+                return None
+
+        self._bbo[sym] = {"bid": dec(x.get("bid")), "ask": dec(x.get("ask")),
+                          "last_trade": dec(x.get("last_trade_price")), "received_at": time.time(),
+                          "event_timestamp": x.get("event_timestamp")}
+        ev, self._bbo_seen = self._bbo_seen, asyncio.Event()
+        ev.set()
+
+    async def book(self, symbol: str, max_age: float = 180, wait: float = 2.0) -> dict | None:
+        """Latest CeFi best bid/ask for symbol from memory, or None if unavailable within wait seconds.
+
+        A cached book stays valid while the websocket is connected, even if the book has been
+        quiet for a while (quiet books simply send no updates).
+        """
+        if self._shared is not None:
+            return await self._shared.book(symbol, max_age=max_age, wait=wait)
+        symbol = symbol.upper()
+        self.start_bbo_stream()
+        deadline = time.time() + wait
+        while True:
+            q = self._bbo.get(symbol)
+            if q:
+                if not (q["bid"] or q["ask"]):
+                    return None  # exchange snapshot says the book is empty
+                fresh = time.time() - q["received_at"] <= max_age
+                if fresh or getattr(self, "_bbo_connected", False):
+                    return dict(q)
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return dict(q) if q and (q["bid"] or q["ask"]) else None
+            ev = self._bbo_seen
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                q = self._bbo.get(symbol)
+                return dict(q) if q and (q["bid"] or q["ask"]) else None
+
+    @property
+    def has_key(self) -> bool:
+        return self.auth is not None
+
+    # ---------- low level ----------
+    async def _request(self, method: str, path: str, *, auth: bool = False, params: dict | None = None,
+                       json_body: dict | None = None, retries: int = 2) -> Any:
+        url = self.base_url + path
+        headers: dict[str, str] = {}
+        attempt = 0
+        refreshed = False
+        while True:
+            attempt += 1
+            if auth:
+                if self.auth is None:
+                    raise TMError("No True Markets API key configured")
+                headers["Authorization"] = "Bearer " + await self.auth.access_token()
+            try:
+                resp = await self.http.request(method, url, params=params, json=json_body, headers=headers)
+            except httpx.HTTPError as exc:
+                if attempt <= retries:
+                    await asyncio.sleep(0.5 * attempt)
+                    continue
+                raise TMError(f"network error calling {path}: {type(exc).__name__}") from exc
+            if resp.status_code == 401 and auth and not refreshed:
+                refreshed = True
+                headers["Authorization"] = "Bearer " + await self.auth.access_token(force_refresh=True)
+                continue
+            if resp.status_code == 429 and attempt <= retries + 1:
+                wait = float(resp.headers.get("X-RateLimit-Reset", "2") or 2)
+                await asyncio.sleep(min(max(wait, 1), 30))
+                continue
+            if resp.status_code >= 500 and attempt <= retries:
+                await asyncio.sleep(0.5 * attempt)
+                continue
+            if resp.status_code >= 400:
+                body = None
+                try:
+                    body = resp.json()
+                except Exception:  # noqa: BLE001
+                    body = resp.text[:300]
+                msg = body.get("message") if isinstance(body, dict) else str(body)
+                code = body.get("code") or body.get("type") if isinstance(body, dict) else None
+                raise TMError(f"{method} {path} failed: HTTP {resp.status_code} {msg or ''}".strip(),
+                              resp.status_code, code, body)
+            if not resp.content:
+                return {}
+            try:
+                return resp.json()
+            except json.JSONDecodeError:
+                return {}
+
+    # ---------- public market data ----------
+    async def assets(self, max_age: float = 60) -> list[dict]:
+        if self._shared is not None:
+            return await self._shared.assets(max_age=max_age)
+        async with self._lock:
+            if self._catalog is None or time.time() - self._catalog_at > max_age:
+                data = await self._request("GET", "/v1/gateway/assets", params={"asset_class": "stock"})
+                self._catalog = data.get("data", []) if isinstance(data, dict) else []
+                self._catalog_at = time.time()
+            return self._catalog
+
+    async def arena_assets(self, max_age: float = 60) -> dict[str, dict]:
+        """symbol -> CeFi catalog entry for the 20 Arena books."""
+        out: dict[str, dict] = {}
+        for a in await self.assets(max_age):
+            sym = str(a.get("symbol", "")).upper()
+            if a.get("venue") == "cefi" and sym in ARENA_SYMBOLS:
+                out[sym] = a
+        return out
+
+    async def price(self, symbol: str, max_age: float = 5) -> dict:
+        """Live price info: {'last': Decimal, 'change_24h_pct': Decimal|None}."""
+        if self._shared is not None:
+            return await self._shared.price(symbol, max_age=max_age)
+        symbol = symbol.upper()
+        cached = self._price_cache.get(symbol)
+        if cached and time.time() - cached[0] < max_age:
+            return cached[1]
+        data = await self._request("GET", "/v1/defi/market/prices", params={"symbol": symbol})
+        candles = {c.get("interval"): c for c in data.get("candles", [])}
+        last = None
+        for iv in ("30s", "1h", "4h", "24h"):
+            if iv in candles and candles[iv].get("closePrice"):
+                last = Decimal(str(candles[iv]["closePrice"]))
+                break
+        if last is None or last <= 0:
+            raise TMError(f"no live price for {symbol}")
+        change = None
+        day = candles.get("24h")
+        if day and day.get("openPrice"):
+            op = Decimal(str(day["openPrice"]))
+            if op > 0:
+                change = (last - op) / op * 100
+        info = {"last": last, "change_24h_pct": change}
+        self._price_cache[symbol] = (time.time(), info)
+        return info
+
+    async def availability(self) -> dict:
+        if self._shared is not None:
+            return await self._shared.availability()
+        return await self._request("GET", "/v1/gateway/assets/availability")
+
+    # ---------- authenticated trading ----------
+    async def balances(self) -> list[dict]:
+        data = await self._request("GET", "/v1/gateway/balances", auth=True)
+        return data.get("data", []) if isinstance(data, dict) else []
+
+    async def positions(self) -> Any:
+        return await self._request("GET", "/v1/gateway/positions", auth=True)
+
+    async def create_order(self, body: dict) -> dict:
+        return await self._request("POST", "/v1/gateway/orders", auth=True, json_body=body)
+
+    async def execute_order(self, order_id: str, signatures: list[str]) -> dict:
+        return await self._request("POST", f"/v1/gateway/orders/{order_id}/execute", auth=True,
+                                   json_body={"signatures": signatures, "auth_type": "api_key"})
+
+    async def get_order(self, order_id: str) -> dict:
+        return await self._request("GET", f"/v1/gateway/orders/{order_id}", auth=True)
+
+    async def list_orders(self, status: str | None = None, venue: str = "cefi", limit: int = 50) -> list[dict]:
+        params: dict[str, Any] = {"venue": venue, "limit": limit}
+        if status:
+            params["status"] = status
+        data = await self._request("GET", "/v1/gateway/orders", auth=True, params=params)
+        return data.get("data", []) if isinstance(data, dict) else []
+
+    async def list_all_orders(self, venue: str = "cefi", max_pages: int = 50) -> list[dict]:
+        """All orders (any status) with execution data, following next_cursor pagination."""
+        out: list[dict] = []
+        cursor = None
+        for _ in range(max_pages):
+            params: dict[str, Any] = {"venue": venue, "limit": 100}
+            if cursor:
+                params["cursor"] = cursor
+            data = await self._request("GET", "/v1/gateway/orders", auth=True, params=params)
+            if not isinstance(data, dict):
+                break
+            out.extend(data.get("data") or [])
+            cursor = data.get("next_cursor") or (data.get("pagination") or {}).get("next_cursor")
+            if not cursor:
+                break
+        return out
+
+    async def list_cefi_trade_reports(self, max_pages: int = 100) -> list[dict]:
+        """REPORT_TRADE activity from the CeFi exchange (full history), with liq_flag TAKER/MAKER/SETTER.
+
+        `external_id` on each report is the gateway order id. Needs the same bearer token plus the
+        x-truex-auth-timestamp header (Unix seconds).
+        """
+        if self.auth is None:
+            raise TMError("No True Markets API key configured")
+        out: list[dict] = []
+        skip = 0
+        for _ in range(max_pages):
+            params = {"size": 100, "skip": skip, "msg_type": "REPORT_TRADE"}
+            headers = {"Authorization": "Bearer " + await self.auth.access_token(),
+                       "x-truex-auth-timestamp": str(int(time.time()))}
+            resp = await self.http.get(CEFI_DIRECT_URL + "/v1/cefi/orders/activity", params=params, headers=headers)
+            if resp.status_code == 401:
+                headers["Authorization"] = "Bearer " + await self.auth.access_token(force_refresh=True)
+                headers["x-truex-auth-timestamp"] = str(int(time.time()))
+                resp = await self.http.get(CEFI_DIRECT_URL + "/v1/cefi/orders/activity", params=params, headers=headers)
+            if resp.status_code >= 400:
+                raise TMError(f"GET /v1/cefi/orders/activity failed: HTTP {resp.status_code}", resp.status_code)
+            data = resp.json()
+            items = data if isinstance(data, list) else (data.get("data") or [])
+            out.extend(x for x in items if x.get("msg_type", "REPORT_TRADE") == "REPORT_TRADE")
+            if len(items) < 100:
+                break
+            skip += 100
+        return out
+
+    async def cancel_order(self, order_id: str) -> dict:
+        return await self._request("POST", f"/v1/gateway/orders/{order_id}/cancel", auth=True, json_body={})
+
+    async def cancel_execute(self, order_id: str, signatures: list[str]) -> dict:
+        return await self._request("POST", f"/v1/gateway/orders/{order_id}/cancel/execute", auth=True,
+                                   json_body={"signatures": signatures, "auth_type": "api_key"})
+
+    async def cancel_all(self, venue: str = "cefi") -> dict:
+        return await self._request("POST", "/v1/gateway/orders/all/cancel", auth=True, json_body={"venue": venue})
+
+    def sign_payloads(self, payloads: list[dict]) -> list[str]:
+        if self.auth is None:
+            raise TMError("No True Markets API key configured")
+        return [self.auth.stamp(p["payload"]) for p in payloads]
+

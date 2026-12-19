@@ -1,0 +1,132 @@
+"""True Markets CeFi exchange order rules: tick size, lot size, $1 minimum, price bands.
+
+Source: https://docs.truemarkets.co/documentation/increment-sizes/ and
+https://docs.truemarkets.co/documentation/price-bands/
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
+
+D = Decimal
+
+MIN_NOTIONAL = D("1.00")
+DEFAULT_BAND_PCT = D("2.5")  # docs: "typically 2.5%"; can vary per asset
+
+
+@dataclass(frozen=True)
+class Bucket:
+    bucket: int
+    lower: Decimal
+    upper: Decimal | None  # inclusive upper bound; None = infinity
+    tick: Decimal
+    lot: Decimal
+
+
+BUCKETS: list[Bucket] = [
+    Bucket(1, D("500000"), None, D("1"), D("0.0000001")),
+    Bucket(2, D("100000"), D("499999.5"), D("0.5"), D("0.000001")),
+    Bucket(3, D("10000"), D("99999.9"), D("0.1"), D("0.00001")),
+    Bucket(4, D("1000"), D("9999.99"), D("0.01"), D("0.0001")),
+    Bucket(5, D("10"), D("999.999"), D("0.001"), D("0.001")),
+    Bucket(6, D("0.1"), D("9.9999"), D("0.0001"), D("0.1")),
+    Bucket(7, D("0.001"), D("0.099999"), D("0.000001"), D("10")),
+    Bucket(8, D("0.00001"), D("0.00009999"), D("0.00000001"), D("1000")),
+    Bucket(9, D("0"), D("0.0000099999"), D("0.0000000001"), D("100000")),
+]
+
+
+class RuleError(ValueError):
+    pass
+
+
+def bucket_for(price: Decimal) -> Bucket:
+    price = D(price)
+    if price <= 0:
+        raise RuleError("price must be positive")
+    for b in BUCKETS:
+        if price >= b.lower and (b.upper is None or price <= b.upper):
+            return b
+    # Price sits in a gap between bucket bounds: use the bucket of the lower bound below it.
+    for b in BUCKETS:
+        if price >= b.lower:
+            return b
+    return BUCKETS[-1]
+
+
+def _is_multiple(value: Decimal, step: Decimal) -> bool:
+    q = value / step
+    return q == q.to_integral_value()
+
+
+def round_price(price: Decimal, side: str = "nearest") -> Decimal:
+    """Round a price to a valid tick. side: 'buy' rounds down, 'sell' rounds up, else nearest."""
+    price = D(price)
+    mode = ROUND_FLOOR if side == "buy" else (ROUND_CEILING if side == "sell" else ROUND_HALF_UP)
+    rounded = price
+    for _ in range(3):  # re-evaluate if rounding crosses a bucket boundary
+        tick = bucket_for(rounded).tick
+        new = (price / tick).to_integral_value(rounding=mode) * tick
+        if new <= 0:
+            new = tick
+        if new == rounded and bucket_for(new).tick == tick:
+            break
+        rounded = new
+        if bucket_for(rounded).tick == tick:
+            break
+    return rounded
+
+
+def round_qty(qty: Decimal, price: Decimal, mode: str = "floor") -> Decimal:
+    """Round a base quantity to a valid lot size for the price's bucket."""
+    qty = D(qty)
+    lot = bucket_for(D(price)).lot
+    m = ROUND_FLOOR if mode == "floor" else (ROUND_CEILING if mode == "ceil" else ROUND_HALF_UP)
+    return (qty / lot).to_integral_value(rounding=m) * lot
+
+
+def fmt(value: Decimal) -> str:
+    """Decimal -> plain string without exponent or trailing zeros."""
+    s = format(D(value).normalize(), "f")
+    return s
+
+
+def price_band(ref_price: Decimal, band_pct: Decimal = DEFAULT_BAND_PCT) -> tuple[Decimal, Decimal]:
+    ref = D(ref_price)
+    return ref * (1 - D(band_pct) / 100), ref * (1 + D(band_pct) / 100)
+
+
+def validate_order(price: Decimal | None, qty: Decimal, side: str, ref_price: Decimal | None = None,
+                   band_pct: Decimal = DEFAULT_BAND_PCT, order_type: str = "limit") -> list[str]:
+    """Return a list of rule violations (empty = OK)."""
+    problems: list[str] = []
+    qty = D(qty)
+    if qty <= 0:
+        problems.append("quantity must be positive")
+    px = D(price) if price is not None else (D(ref_price) if ref_price is not None else None)
+    if px is None or px <= 0:
+        problems.append("no valid price to value the order")
+        return problems
+    b = bucket_for(px)
+    if order_type == "limit" and price is not None and not _is_multiple(D(price), b.tick):
+        problems.append("price " + fmt(D(price)) + " is not a multiple of tick " + fmt(b.tick))
+    if qty > 0 and not _is_multiple(qty, b.lot):
+        problems.append("quantity " + fmt(qty) + " is not a multiple of lot " + fmt(b.lot))
+    if qty * px < MIN_NOTIONAL:
+        problems.append("order value $" + fmt((qty * px).quantize(D('0.0001'))) + " is below the $1.00 minimum")
+    # Price bands apply to orders that execute on arrival; passive resting orders are exempt.
+    if ref_price is not None and D(ref_price) > 0 and (price is not None or order_type == "market"):
+        ref = D(ref_price)
+        p = D(price) if price is not None else ref
+        aggressive = order_type == "market" or (side == "buy" and p >= ref) or (side == "sell" and p <= ref)
+        if aggressive:
+            lo, hi = price_band(ref, band_pct)
+            if p < lo or p > hi:
+                problems.append("price " + fmt(p) + " is outside the " + fmt(D(band_pct)) + "% band around " + fmt(ref))
+    return problems
+
+
+def size_from_usd(usd: Decimal, price: Decimal) -> Decimal:
+    """Largest lot-valid base quantity whose value is <= usd."""
+    return round_qty(D(usd) / D(price), D(price), "floor")
+

@@ -1,0 +1,24 @@
+services:
+  - type: worker
+    name: truemarket-bot
+    runtime: docker
+    region: frankfurt
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    disk:
+      name: truemarket-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: TRUEMARKET_BOT_TOKEN
+        sync: false
+      - key: TRUEMARKET_API_KEY_JSON
+        sync: false
+      - key: ALLOWED_TELEGRAM_USER_IDS
+        sync: false
+      - key: DRY_RUN
+        value: "true"
+      - key: DB_PATH
+        value: /data/truemarket.db
+      - key: PAPER_START_USDC
+        value: "10000"

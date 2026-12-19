@@ -1,0 +1,684 @@
+#!/usr/bin/env python3
+"""Verification suite for the True Markets Telegram trading bot (dry-run only; never places real orders)."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import time
+import traceback
+from decimal import Decimal
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+import rules
+import tmauth
+from rules import D
+from store import Store
+from tmclient import ARENA_SYMBOLS, LOW_LIQ_SYMBOLS, TrueMarketsClient
+from engine import Engine, TradeError
+
+RESULTS: list[tuple[str, bool, str]] = []
+
+
+def check(name: str, cond: bool, detail: str = "") -> None:
+    RESULTS.append((name, bool(cond), detail))
+    print(("PASS " if cond else "FAIL ") + name + (f" — {detail}" if detail else ""))
+
+
+def test_rules() -> None:
+    print("\n== 1. Tick / lot / minimum / price band rules ==")
+    expected = [
+        ("600000", 1, "1", "0.0000001"), ("499999.5", 2, "0.5", "0.000001"), ("100000", 2, "0.5", "0.000001"),
+        ("99999.9", 3, "0.1", "0.00001"), ("10000", 3, "0.1", "0.00001"), ("9999.99", 4, "0.01", "0.0001"),
+        ("1000", 4, "0.01", "0.0001"), ("999.999", 5, "0.001", "0.001"), ("10", 5, "0.001", "0.001"),
+        ("9.9999", 6, "0.0001", "0.1"), ("0.1", 6, "0.0001", "0.1"), ("0.099999", 7, "0.000001", "10"),
+        ("0.001", 7, "0.000001", "10"), ("0.00009999", 8, "0.00000001", "1000"), ("0.00001", 8, "0.00000001", "1000"),
+        ("0.0000099999", 9, "0.0000000001", "100000"),
+    ]
+    ok = True
+    for p, b, t, l in expected:
+        bk = rules.bucket_for(D(p))
+        if not (bk.bucket == b and bk.tick == D(t) and bk.lot == D(l)):
+            ok = False
+            print("   mismatch", p, bk)
+    check("bucket lookup matches docs table for all 9 buckets", ok, f"{len(expected)} boundary prices")
+
+    cases = [
+        ("140.6302968", "140.630", "140.631"),
+        ("1500.004", "1500.00", "1500.01"),
+        ("12345.67", "12345.6", "12345.7"),
+        ("250000.3", "250000.0", "250000.5"),
+        ("600000.4", "600000", "600001"),
+        ("5.00037", "5.0003", "5.0004"),
+        ("0.0500004", "0.05", "0.050001"),
+    ]
+    ok = True
+    for p, dn, up in cases:
+        got_dn = rules.round_price(D(p), "buy")
+        got_up = rules.round_price(D(p), "sell")
+        if got_dn != D(dn) or got_up != D(up):
+            ok = False
+            print("   rounding mismatch", p, got_dn, got_up, "expected", dn, up)
+    check("tick rounding down/up across price bands", ok, f"{len(cases)} cases")
+
+    q1 = rules.round_qty(D("0.1426789"), D("140.63"))
+    q2 = rules.round_qty(D("1.23456"), D("1500"))
+    q3 = rules.round_qty(D("0.0000123"), D("600000"))
+    check("lot rounding floors to bucket lot size", q1 == D("0.142") and q2 == D("1.2345") and q3 == D("0.0000123"),
+          f"{q1}, {q2}, {q3}")
+    s = rules.size_from_usd(D("20"), D("140.631"))
+    check("size_from_usd stays <= budget and lot-valid", s * D("140.631") <= 20 and s == D("0.142"), f"qty {s}")
+
+    p = rules.validate_order(D("140.630"), D("0.001"), "buy", D("140.63"))
+    check("$1 minimum notional enforced", any("minimum" in x for x in p), str(p))
+    p = rules.validate_order(D("140.6305"), D("0.1"), "buy", D("140.63"))
+    check("off-tick limit price rejected", any("tick" in x for x in p), str(p))
+    p = rules.validate_order(D("140.630"), D("0.1005"), "buy", D("140.63"))
+    check("off-lot quantity rejected", any("lot" in x for x in p), str(p))
+    p = rules.validate_order(D("150.000"), D("0.1"), "buy", D("140.63"))
+    check("aggressive buy >2.5% above reference rejected", any("band" in x for x in p), str(p))
+    p = rules.validate_order(D("130.000"), D("0.1"), "sell", D("140.63"))
+    check("aggressive sell >2.5% below reference rejected", any("band" in x for x in p), str(p))
+    p = rules.validate_order(D("130.000"), D("0.1"), "buy", D("140.63"))
+    check("passive buy below market exempt from band", not any("band" in x for x in p), str(p) or "no problems")
+    p = rules.validate_order(D("140.630"), D("0.1"), "buy", D("140.63"))
+    check("valid order passes all checks", p == [], str(p) or "no problems")
+
+
+async def test_live(client: TrueMarketsClient) -> None:
+    print("\n== 2. Live True Markets catalog and prices ==")
+    assets = await client.assets(max_age=0)
+    arena = await client.arena_assets(max_age=0)
+    check("catalog GET /v1/gateway/assets?asset_class=stock returns data", len(assets) > 100, f"{len(assets)} stock listings")
+    missing = [s for s in ARENA_SYMBOLS if s not in arena]
+    check("all 20 Arena symbols present as CeFi listings", not missing, f"found {len(arena)}/20" + (f", missing {missing}" if missing else ""))
+    limit_ok = [s for s, a in arena.items() if "limit" in (a.get("order_types") or [])]
+    check("Arena CeFi listings support limit orders", len(limit_ok) == len(arena), f"{len(limit_ok)}/{len(arena)}")
+    prices = await asyncio.gather(*(client.price(s, max_age=0) for s in ARENA_SYMBOLS), return_exceptions=True)
+    good = [(s, p) for s, p in zip(ARENA_SYMBOLS, prices) if not isinstance(p, Exception) and p["last"] > 0]
+    detail = ", ".join(f"{s}={p['last']:.2f}" for s, p in good)
+    check("live prices for all 20 Arena symbols", len(good) == 20, detail)
+    flags = ", ".join(f"{s}:{'tradeable' if arena[s].get('tradeable') else 'NOT tradeable'}" for s in ARENA_SYMBOLS if s in arena)
+    print("   tradeable flags:", flags)
+    av = await client.availability()
+    print(f"   availability from this host: country={av.get('country')} allowed_product_types={av.get('allowed_product_types')} "
+          f"allowed_asset_classes={av.get('allowed_asset_classes')}")
+
+
+def test_signing() -> None:
+    print("\n== 3. ES256 challenge signature and Turnkey payload stamp (ephemeral P-256 key) ==")
+    key = ec.generate_private_key(ec.SECP256R1())
+    nums = key.private_numbers()
+    pub = nums.public_numbers
+    jwk = {"kty": "EC", "crv": "P-256",
+           "x": tmauth.b64u(pub.x.to_bytes(32, "big")), "y": tmauth.b64u(pub.y.to_bytes(32, "big")),
+           "d": tmauth.b64u(nums.private_value.to_bytes(32, "big"))}
+    bundle = {"key_id": "test-key-id-1234", "private_key": jwk, "algorithm": "ES256"}
+    key_id, loaded = tmauth.parse_key_bundle(bundle)
+    check("key bundle (JWK) loads", loaded.private_numbers().private_value == nums.private_value)
+
+    os.environ["TRUEMARKET_API_KEY_JSON"] = json.dumps(bundle)
+    a = tmauth.load_key_from_env()
+    os.environ["TRUEMARKET_API_KEY_JSON"] = base64.b64encode(json.dumps(bundle).encode()).decode()
+    b = tmauth.load_key_from_env()
+    del os.environ["TRUEMARKET_API_KEY_JSON"]
+    check("key loads from TRUEMARKET_API_KEY_JSON as raw JSON and base64 JSON", bool(a and b and a[0] == b[0] == key_id))
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        json.dump(bundle, f)
+        path = f.name
+    os.environ["TRUEMARKET_API_KEY_FILE"] = path
+    c = tmauth.load_key_from_env()
+    del os.environ["TRUEMARKET_API_KEY_FILE"]
+    os.unlink(path)
+    check("key loads from TRUEMARKET_API_KEY_FILE", c is not None and c[0] == key_id)
+
+    ts = int(time.time())
+    sig = tmauth.sign_challenge(loaded, key_id, ts)
+    raw = tmauth.b64u_decode(sig)
+    r = int.from_bytes(raw[:32], "big")
+    s = int.from_bytes(raw[32:], "big")
+    verified = True
+    try:
+        loaded.public_key().verify(encode_dss_signature(r, s), f"{key_id}.{ts}".encode(), ec.ECDSA(hashes.SHA256()))
+    except Exception:  # noqa: BLE001
+        verified = False
+    check("ES256 challenge signature is raw r||s (64 bytes) and verifies", len(raw) == 64 and verified and "=" not in sig)
+
+    payload = '{"kind":"test","order":"abc"}'
+    stamp = tmauth.turnkey_stamp(loaded, payload)
+    obj = json.loads(tmauth.b64u_decode(stamp))
+    der = bytes.fromhex(obj["signature"])
+    ok_sig = True
+    try:
+        loaded.public_key().verify(der, payload.encode(), ec.ECDSA(hashes.SHA256()))
+    except Exception:  # noqa: BLE001
+        ok_sig = False
+    comp = loaded.public_key().public_bytes(Encoding.X962, PublicFormat.CompressedPoint).hex()
+    check("Turnkey stamp: base64url JSON, DER-hex signature verifies, compressed pubkey, scheme",
+          ok_sig and obj["publicKey"] == comp and len(comp) == 66 and obj["scheme"] == "SIGNATURE_SCHEME_TK_API_P256",
+          f"scheme={obj['scheme']}")
+    try:
+        from truemarkets import auth as sdk_auth
+        sdk_stamp = sdk_auth.turnkey_stamp(loaded, payload.encode())
+        sdk_obj = json.loads(tmauth.b64u_decode(sdk_stamp))
+        sdk_sig_ok = True
+        try:
+            loaded.public_key().verify(bytes.fromhex(sdk_obj["signature"]), payload.encode(), ec.ECDSA(hashes.SHA256()))
+        except Exception:  # noqa: BLE001
+            sdk_sig_ok = False
+        same_chal_len = len(tmauth.b64u_decode(sdk_auth.sign_challenge(loaded, key_id, ts))) == 64
+        check("matches official truemarkets SDK stamp structure and challenge format",
+              sdk_sig_ok and same_chal_len and sdk_obj["publicKey"] == obj["publicKey"] and sdk_obj["scheme"] == obj["scheme"])
+    except ImportError:
+        check("official SDK available for cross-check", False, "truemarkets SDK not installed")
+
+
+async def test_dry_run(client: TrueMarketsClient) -> None:
+    print("\n== 4. End-to-end dry-run trading ==")
+    tmp = tempfile.mkdtemp(prefix="tmverify-")
+    db = os.path.join(tmp, "truemarket.db")
+    store = Store(db)
+    engine = Engine(client, store, dry_run_default=True, fill_timeout=6, poll_interval=0.5)
+    check("starts in dry-run mode by default", engine.is_dry)
+    jm = sqlite3.connect(db).execute("PRAGMA journal_mode").fetchone()[0]
+    check("SQLite database uses WAL mode", jm.lower() == "wal", f"journal_mode={jm}")
+    notes: list[str] = []
+
+    async def notify(t: str):
+        notes.append(t)
+    engine.notify = notify
+
+    arena = await client.arena_assets()
+    sym = next(s for s in ("NVDAC", "TSLAC", "MSTRC") if arena.get(s, {}).get("tradeable"))
+
+    buy = await engine.buy(sym, D("20"))
+    check(f"manual limit buy {sym} $20 at live price fills (dry)", buy["status"] == "complete" and buy["type"] == "limit"
+          and buy["filled_qty"] > 0, f"id={buy['id']} qty={buy['filled_qty']} px={buy['avg_price']} liq={buy['liquidity']}")
+    check("buy size respects $20 budget", buy["filled_qty"] * buy["avg_price"] <= 20)
+
+    last = await engine.live_price(sym)
+    rest = await engine.buy(sym, D("10"), rules.round_price(last * D("0.99"), "buy"))
+    opens = await engine.open_orders()
+    check("limit buy 1% below market rests as active", rest["status"] == "active" and any(o["id"] == rest["id"] for o in opens),
+          f"status={rest['status']}")
+    c = await engine.cancel(rest["id"])
+    check("cancel resting order", c["status"] == "canceled")
+
+    sell = await engine.sell(sym, "all")
+    check(f"manual limit sell all {sym} fills (dry)", sell["status"] == "complete" and sell["filled_qty"] == buy["filled_qty"],
+          f"qty={sell['filled_qty']} px={sell['avg_price']}")
+    _, holdings, _ = engine.paper_state()
+    check("position flat after selling all", holdings.get(sym, D(0)) == 0)
+
+    await engine.buy(sym, D("10"))
+    ms = await engine.sell(sym, "all", market=True)
+    check("market sell (/msell) fills (dry)", ms["status"] == "complete" and ms["type"] == "market")
+
+    blocked = [s for s, a in arena.items() if not a.get("tradeable")]
+    if blocked:
+        try:
+            await engine.buy(blocked[0], D("10"))
+            check(f"buy blocked for untradeable {blocked[0]}", False)
+        except TradeError as exc:
+            check(f"buy blocked for untradeable {blocked[0]}", True, str(exc))
+
+    try:
+        await engine.buy(sym, D("500"))
+        check("max_order cap blocks $500 order", False)
+    except TradeError as exc:
+        check("max_order cap blocks $500 order", "max order" in str(exc), str(exc))
+    try:
+        await engine.buy(sym, D("0.5"))
+        check("$1 minimum blocks tiny order", False)
+    except TradeError as exc:
+        check("$1 minimum blocks tiny order", "minimum" in str(exc) or "zero" in str(exc), str(exc))
+    engine.set_limit("max_vol", D("1"))
+    try:
+        await engine.buy(sym, D("10"))
+        check("max daily volume cap blocks order", False)
+    except TradeError as exc:
+        check("max daily volume cap blocks order", "volume cap" in str(exc), str(exc))
+    engine.set_limit("max_vol", D("5000"))
+
+    notes.clear()
+    job = await engine.auto_start(sym, D("10"), delay_sec=2, max_cycles=2)
+    await asyncio.wait_for(job.task, timeout=90)
+    cycles = [c for c in store.list_cycles("dry", 10) if c["symbol"] == sym and c["status"] == "done"]
+    check("auto loop ran exactly 2 cycles (limit buy -> 2s -> market sell)", job.cycles_done == 2 and len(cycles) >= 2,
+          f"cycles_done={job.cycles_done}, reason={job.stop_reason}")
+    for cc in cycles[:2]:
+        print(f"   cycle #{cc['id']}: qty={cc['qty']} buy={cc['buy_price']} sell={cc['sell_price']} pnl={cc['pnl']} pts={cc['points']}")
+    check("cycle updates sent", sum(1 for n in notes if "cycle #" in n) == 2, f"{len(notes)} notifications")
+    auto_sells = [o for o in store.list_orders(mode="dry", symbol=sym) if o["source"] == "auto" and o["side"] == "sell"]
+    check("auto sell leg uses limit sells at the live bid", len(auto_sells) >= 2 and all(o["type"] == "limit" for o in auto_sells),
+          f"{len(auto_sells)} auto sells, types={sorted({o['type'] for o in auto_sells})}")
+    check("buy-filled progress updates sent", sum(1 for n in notes if "bought" in n) >= 2)
+    check("no orphan open orders after auto loop", len(await engine.open_orders()) == 0)
+    _, holdings, _ = engine.paper_state()
+    check("no leftover position after auto loop", holdings.get(sym, D(0)) == 0)
+
+    try:
+        await engine.auto_start(sym, D("100"))
+        check("auto start above max_order blocked", False)
+    except TradeError as exc:
+        check("auto start above max_order blocked", "max order" in str(exc), str(exc))
+
+    orig_place = engine.place
+    calls = {"n": 0}
+
+    async def passive_first_buy(*a, **kw):
+        if kw.get("source") == "auto" and a[1] == "buy" and calls["n"] == 0:
+            calls["n"] += 1
+            last_px = await engine.live_price(a[0])
+            return await orig_place(a[0], "buy", "limit", usd_amount=kw.get("usd_amount"),
+                                    price=rules.round_price(last_px * D("0.99"), "buy"), source="auto")
+        return await orig_place(*a, **kw)
+    engine.place = passive_first_buy  # type: ignore[assignment]
+    engine.fill_timeout = 2
+    notes.clear()
+    job = await engine.auto_start(sym, D("10"), delay_sec=1, max_cycles=1)
+    await asyncio.wait_for(job.task, timeout=60)
+    engine.place = orig_place  # type: ignore[assignment]
+    requoted = any("Re-quoting" in n for n in notes)
+    canceled = [o for o in store.list_orders(mode="dry", symbol=sym) if o["source"] == "auto" and o["status"] == "canceled"]
+    check("unfilled auto buy is canceled after timeout and re-quoted", requoted and len(canceled) >= 1 and job.cycles_done == 1,
+          f"requoted={requoted}, canceled={len(canceled)}, cycles={job.cycles_done}")
+    check("no orphan orders after re-quote", len(await engine.open_orders()) == 0)
+
+    job = await engine.auto_start(sym, D("10"), delay_sec=120, max_cycles=0)
+    await asyncio.sleep(3)
+    running_before = len(engine.jobs)
+    rest = await engine.buy(sym, D("10"), rules.round_price((await engine.live_price(sym)) * D("0.99"), "buy"))
+    t0 = time.time()
+    res = await engine.emergency_stop()
+    dt = time.time() - t0
+    check("/stop kill switch stops running loops", running_before == 1 and len(engine.jobs) == 0 and job.task.done(),
+          f"stopped {res['loops']} in {dt:.1f}s, reason={job.stop_reason}")
+    check("/stop cancels active orders", (await engine.open_orders()) == [], f"resting order status={store.get_order(rest['id'])['status']}")
+    _, holdings, _ = engine.paper_state()
+    check("/stop closes the loop's held position", holdings.get(sym, D(0)) == 0, f"held={holdings.get(sym, D(0))}")
+    try:
+        job2 = await engine.auto_start(sym, D("10"), delay_sec=1, max_cycles=1)
+        await asyncio.wait_for(job2.task, timeout=60)
+        check("auto start re-arms after kill switch", not engine.kill_switch and job2.cycles_done == 1)
+    except TradeError as exc:
+        check("auto start re-arms after kill switch", False, str(exc))
+
+    try:
+        engine.set_mode("live")
+        check("live mode refused without API key", engine.client.has_key)
+    except TradeError as exc:
+        check("live mode refused without API key", "API key" in str(exc), str(exc))
+
+    st = await engine.stats()
+    print("   stats: fills=%d volume=$%.2f realized_pnl=$%.4f est_points=%.1f" % (st["fills"], st["volume"], st["realized_pnl"], st["points"]))
+    check("stats computed (volume, PnL, Arena points)", st["fills"] > 0 and st["volume"] > 0 and st["points"] > 0)
+    store.close()
+
+
+async def test_bot() -> None:
+    print("\n== 5. bot.py import and handler registration ==")
+    import bot
+    tmp = tempfile.mkdtemp(prefix="tmbot-")
+    store = Store(os.path.join(tmp, "t.db"))
+    client = TrueMarketsClient(None)
+    engine = Engine(client, store)
+    app = bot.build_app("123456:TEST-TOKEN-NOT-REAL", engine, store)
+    cmds = set()
+    for group in app.handlers.values():
+        for h in group:
+            if hasattr(h, "commands"):
+                cmds |= set(h.commands)
+    required = {"start", "markets", "buy", "sell", "msell", "orders", "cancel", "balance", "positions", "stats",
+                "auto", "stop", "mode", "limits", "setlimit"}
+    check("all required commands registered", required <= cmds, ", ".join(sorted(cmds)))
+    from telegram.ext import CallbackQueryHandler
+    check("inline button callback handler registered", any(isinstance(h, CallbackQueryHandler) for g in app.handlers.values() for h in g))
+    text, syms = await bot.markets_text(engine, "all")
+    check("/markets renders 20 books with prices", len(syms) == 20 and "NVDAC" in text and "10x" in text)
+    text10, syms10 = await bot.markets_text(engine, "10x")
+    check("/markets 10x lists the 12 low-liquidity books", len(syms10) == 12 and set(syms10) == LOW_LIQ_SYMBOLS)
+    print(text.replace("<pre>", "").replace("</pre>", ""))
+    kb = bot.markets_keyboard(syms)
+    check("markets inline keyboard has buttons for all symbols", sum(len(r) for r in kb.inline_keyboard) >= 20)
+    check("access: first /start user allowed when no allowlist", bot.is_authorized(store, 111))
+    check("access: second user blocked before lock", not bot.is_authorized(store, 222))
+    store.set_setting("owner_id", "111")
+    check("access: locked owner allowed, others blocked", bot.is_authorized(store, 111) and not bot.is_authorized(store, 333))
+    # Auto Trade button flow (no Telegram network; handlers called with stub updates)
+    menu_cbs = [b.callback_data for row in bot.main_menu().inline_keyboard for b in row]
+    check("main menu has 🤖 Auto Trade and 🛑 Stop Auto buttons", "auto" in menu_cbs and "autostop" in menu_cbs, ", ".join(menu_cbs))
+
+    class Msg:
+        def __init__(self):
+            self.sent = []
+        async def reply_text(self, text, reply_markup=None, parse_mode=None):
+            self.sent.append((text, reply_markup))
+
+    class Q:
+        def __init__(self, data):
+            self.data = data
+        async def answer(self, *a, **k):
+            return None
+        async def edit_message_text(self, text, reply_markup=None, parse_mode=None):
+            Msg.sent.append((text, reply_markup))
+
+    class U:
+        def __init__(self, data=None):
+            self.callback_query = Q(data) if data else None
+            self.effective_message = Msg()
+            self.effective_user = type("Usr", (), {"id": 111})()
+            self.effective_chat = type("Ch", (), {"id": 111})()
+
+    class Ctx:
+        def __init__(self, args=None):
+            self.args = args or []
+            self.application = app
+            self.user_data = {}
+    Msg.sent = []
+    shown = []
+    for data in ["auto", "am:TSLAC", "as:TSLAC:10", "ad:TSLAC:10:120"]:
+        u = U(data)
+        await bot.on_callback(u, Ctx())
+        shown.append((Msg.sent or u.effective_message.sent)[-1])
+        Msg.sent = []
+    mk = [b.callback_data for row in shown[0][1].inline_keyboard for b in row]
+    sz = [b.callback_data for row in shown[1][1].inline_keyboard for b in row]
+    dl = [b.callback_data for row in shown[2][1].inline_keyboard for b in row]
+    cf = [b.callback_data for row in shown[3][1].inline_keyboard for b in row]
+    check("Auto Trade picker: market -> size -> delay -> confirm", "am:TSLAC" in mk and "as:TSLAC:10" in sz
+          and "ad:TSLAC:10:120" in dl and "ag:TSLAC:10:120" in cf, f"confirm={cf}")
+    u = U()
+    await bot.cmd_auto(u, Ctx([]))
+    check("/auto with no args opens the Auto Trade picker", "Step 1/3" in u.effective_message.sent[-1][0])
+    u = U("ag:TSLAC:10:2")
+    await bot.on_callback(u, Ctx())
+    started = "TSLAC" in engine.jobs
+    check("▶️ Start Auto Trade button starts the loop", started, (Msg.sent or [("?", None)])[-1][0][:80])
+    await asyncio.sleep(3)
+    u = U("autostop")
+    await bot.on_callback(u, Ctx())
+    check("🛑 Stop Auto button stops the loop", "TSLAC" not in engine.jobs and not engine.auto_status())
+    _, holdings, _ = engine.paper_state()
+    check("Stop Auto leaves no held loop position", holdings.get("TSLAC", D(0)) == 0, f"held={holdings.get('TSLAC', D(0))}")
+    u = U()
+    await bot.cmd_auto(u, Ctx(["NVDAC", "5", "1", "1"]))
+    job = engine.jobs.get("NVDAC")
+    if job:
+        await asyncio.wait_for(job.task, timeout=60)
+    check("/auto SYMBOL USD DELAY MAX_CYCLES one-line start works", job is not None and job.cycles_done == 1,
+          f"cycles={getattr(job, 'cycles_done', None)} reason={getattr(job, 'stop_reason', None)}")
+    # Positions Sell & Refresh buttons
+    await engine.buy("TSLAC", D("15"))
+    u_pos = U("positions")
+    await bot.on_callback(u_pos, Ctx())
+    pos_text, pos_kb = (Msg.sent or u_pos.effective_message.sent)[-1]
+    Msg.sent = []
+    pos_cbs = [b.callback_data for row in pos_kb.inline_keyboard for b in row]
+    pos_labels = [b.text for row in pos_kb.inline_keyboard for b in row]
+    check("Positions view includes per-symbol Sell button and Refresh + Menu",
+          "ps:TSLAC" in pos_cbs and "positions" in pos_cbs and "menu" in pos_cbs
+          and any("Sell TSLAC" in lb for lb in pos_labels) and any("Refresh" in lb for lb in pos_labels),
+          f"cbs={pos_cbs}")
+    u_sell = U("ps:TSLAC")
+    await bot.on_callback(u_sell, Ctx())
+    sell_text, _ = (Msg.sent or u_sell.effective_message.sent)[-1]
+    Msg.sent = []
+    _, h_after, _ = engine.paper_state()
+    check("Positions Sell button sells full held position cleanly",
+          "SELL TSLAC" in sell_text and h_after.get("TSLAC", D(0)) == 0, f"held={h_after.get('TSLAC', D(0))}")
+
+    # Multi-user isolation & encrypted per-user API key onboarding
+    old_allowed = os.environ.get("ALLOWED_TELEGRAM_USER_IDS")
+    old_pub = os.environ.get("PUBLIC_MODE")
+    os.environ["ALLOWED_TELEGRAM_USER_IDS"] = "7006058041"
+    os.environ["PUBLIC_MODE"] = "true"
+    try:
+        tmp2 = tempfile.mkdtemp(prefix="tmmulti-")
+        db2 = os.path.join(tmp2, "multi.db")
+        st2 = Store(db2)
+        owner_priv = ec.generate_private_key(ec.SECP256R1())
+        owner_auth = tmauth.TrueMarketsAuth("owner-key-id-1111", owner_priv)
+        owner_client = TrueMarketsClient(owner_auth)
+        owner_eng = Engine(owner_client, st2.for_user(7006058041), dry_run_default=True)
+        app2 = bot.build_app("999999:MULTI-TEST-SECRET-TOKEN", owner_eng, st2)
+
+        # Group chat blocked in public mode
+        class GrpU:
+            effective_user = type("Usr", (), {"id": 999001})()
+            effective_chat = type("Ch", (), {"id": -100123, "type": "supergroup"})()
+        class PrivU:
+            def __init__(self, uid):
+                self.callback_query = None
+                self.effective_message = Msg()
+                self.effective_user = type("Usr", (), {"id": uid})()
+                self.effective_chat = type("Ch", (), {"id": uid, "type": "private"})()
+        class Ctx2:
+            def __init__(self, args=None):
+                self.args = args or []
+                self.application = app2
+                self.user_data = {}
+
+        check("public mode blocks group chats", not await bot.guard(GrpU(), Ctx2()))
+        check("public mode allows any user in private DM", await bot.guard(PrivU(999001), Ctx2()))
+
+        eng_owner = bot.get_user_engine(app2, 7006058041)
+        eng_b = bot.get_user_engine(app2, 999001)
+        check("owner gets env key; public user B does NOT get owner key",
+              eng_owner is owner_eng and eng_owner.client.has_key and not eng_b.client.has_key)
+        check("public user B shares the single EBBO market client", eng_b.client._shared is owner_client)
+        b_menu_cbs = [b.callback_data for row in bot.main_menu(eng_b, owner=False).inline_keyboard for b in row]
+        check("unconnected public user sees Connect API Key button", "connect" in b_menu_cbs)
+
+        # User B connects their own ES256 key (encrypted at rest)
+        user_b_priv = ec.generate_private_key(ec.SECP256R1())
+        d_b64 = tmauth.b64u(user_b_priv.private_numbers().private_value.to_bytes(32, "big"))
+        b_bundle = json.dumps({"key_id": "userb-key-999001", "algorithm": "ES256",
+                               "private_key": {"kty": "EC", "crv": "P-256", "d": d_b64}})
+        eng_b_live, kid = await bot.connect_user_key_raw(app2, 999001, 999001, b_bundle, validate_remote=False)
+        raw_db_row = sqlite3.connect(db2).execute("SELECT encrypted_key FROM users WHERE user_id='999001'").fetchone()[0]
+        check("user B key is stored encrypted at rest (private scalar not in DB)",
+              kid == "userb-key-999001" and d_b64 not in raw_db_row and eng_b_live.client.has_key
+              and eng_b_live.client.auth.key_id == "userb-key-999001")
+
+        # Strict per-user isolation for orders, limits, and auto loops
+        eng_b_live.set_mode("dry")
+        eng_b_live.set_limit("max_order", D("77"))
+        eng_owner.set_limit("max_order", D("44"))
+        await eng_owner.buy("NVDAC", D("10"))
+        await eng_b_live.buy("TSLAC", D("10"))
+        owner_syms = {o["symbol"] for o in eng_owner.store.list_orders("dry")}
+        b_syms = {o["symbol"] for o in eng_b_live.store.list_orders("dry")}
+        check("strict per-user isolation for orders and limits",
+              owner_syms == {"NVDAC"} and b_syms == {"TSLAC"}
+              and eng_owner.limits()["max_order"] == D("44")
+              and eng_b_live.limits()["max_order"] == D("77"),
+              f"owner={owner_syms} b={b_syms}")
+
+        # /disconnect wipes user B key without touching owner
+        u_disc = PrivU(999001)
+        await bot.cmd_disconnect(u_disc, Ctx2())
+        eng_b_after = bot.get_user_engine(app2, 999001)
+        check("/disconnect removes user B key cleanly without touching owner",
+              not st2.has_user_key(999001) and not eng_b_after.client.has_key and eng_owner.client.has_key)
+
+        for e in list(app2.bot_data.get("engines", {}).values()):
+            await e.client.close()
+        await owner_client.close()
+        st2.close()
+    finally:
+        if old_allowed is None:
+            os.environ.pop("ALLOWED_TELEGRAM_USER_IDS", None)
+        else:
+            os.environ["ALLOWED_TELEGRAM_USER_IDS"] = old_allowed
+        if old_pub is None:
+            os.environ.pop("PUBLIC_MODE", None)
+        else:
+            os.environ["PUBLIC_MODE"] = old_pub
+
+    await client.close()
+    store.close()
+
+
+async def test_trade_report_sync() -> None:
+    print("\n== 6. Live fill sync from exchange trade reports (maker/taker, Arena points, dedup) ==")
+    import bot
+    from engine import maker_share
+
+    class FakeClient:
+        has_key = True
+
+        def __init__(self, orders, reports, fail_reports=False):
+            self.orders, self.reports, self.fail_reports = orders, reports, fail_reports
+
+        async def list_all_orders(self, venue="cefi", max_pages=50):
+            return [dict(o) for o in self.orders]
+
+        async def list_cefi_trade_reports(self, max_pages=100):
+            if self.fail_reports:
+                raise RuntimeError("activity unavailable")
+            return [dict(t) for t in self.reports]
+
+    def order(oid, sym, side, typ, qty, filled, vwap, status):
+        return {"order_id": oid, "asset_symbol": sym, "side": side, "type": typ, "price": vwap, "qty": qty,
+                "executed_qty": filled, "executed_vwap": vwap, "status": status,
+                "updated_at": "2026-12-19T21:11:48.784665Z"}
+
+    def trade(oid, mid, qty, px, flag):
+        return {"msg_type": "REPORT_TRADE", "external_id": oid, "match_id": mid, "trade_qty": qty,
+                "trade_price": px, "liq_flag": flag}
+
+    orders = [
+        # Partially filled resting MSTR limit buy: rested, but its fills were TAKER.
+        order("m1", "MSTR", "buy", "limit", "0.404", "0.288", "61.75", "active"),
+        order("h1", "HOODC", "sell", "limit", "0.333", "0.333", "74.86", "complete"),
+        # Mixed order: part maker (SETTER), part taker.
+        order("x1", "SPY", "buy", "limit", "0.1", "0.1", "700", "complete"),
+        # Filled order with no trade reports -> taker fallback.
+        order("n1", "AAPLC", "buy", "market", "0.01", "0.01", "200", "complete"),
+        order("c1", "NVDA", "buy", "limit", "0.1", "0", "140", "canceled"),
+    ]
+    reports = [
+        trade("m1", "a", "0.2", "61.75", "TAKER"),
+        trade("m1", "b", "0.088", "61.75", "TAKER"),
+        trade("h1", "c", "0.333", "74.86", "TAKER"),
+        trade("x1", "d", "0.04", "700", "SETTER"),
+        trade("x1", "e", "0.06", "700", "TAKER"),
+    ]
+    dup_reports = reports + [dict(reports[0]), dict(reports[3])]  # overlapping pages repeat trades
+
+    exp_vol = D("0.288") * D("61.75") + D("0.333") * D("74.86") + D("0.1") * D("700") + D("0.01") * D("200")
+    exp_maker = D("0.04") * D("700")
+    exp_pts = (D("0.288") * D("61.75")) * 10 + (D("0.333") * D("74.86")) * 10 + \
+        (D("0.04") * D("700")) * 30 + (D("0.06") * D("700")) * 10 + (D("0.01") * D("200")) * 10
+
+    tmp = tempfile.mkdtemp(prefix="tmsync-")
+    store = Store(os.path.join(tmp, "s.db"))
+    eng = Engine(FakeClient(orders, dup_reports), store.for_user(7006058041), dry_run_default=False)
+    eng.mode = "live"
+    check("fresh DB starts empty before sync", len(store.for_user(7006058041).filled_orders_chrono("live")) == 0)
+    ok = await eng.sync_live_fills()
+    st = await eng.stats()
+    check("sync succeeds", ok)
+    check("sync counts only filled orders (4)", st["fills"] == 4, f"fills={st['fills']}")
+    check("synced volume matches exchange", abs(st["volume"] - exp_vol) < D("0.0001"), f"{st['volume']} vs {exp_vol}")
+    m1 = eng.store.get_order("m1")
+    check("partially filled resting MSTR buy is NOT counted as maker",
+          m1["liquidity"] == "taker" and D(m1["maker_notional"] or 0) == 0 and
+          abs(D(m1["points"]) - D("0.288") * D("61.75") * 10) < D("0.0001"),
+          f"liquidity={m1['liquidity']} maker_notional={m1['maker_notional']} points={m1['points']}")
+    x1 = eng.store.get_order("x1")
+    check("mixed maker/taker order split exactly", x1["liquidity"] == "mixed" and
+          abs(D(x1["maker_notional"]) - exp_maker) < D("0.0001"), f"{x1['liquidity']} {x1['maker_notional']}")
+    check("maker/taker volume split", abs(st["maker_volume"] - exp_maker) < D("0.0001") and
+          abs(st["taker_volume"] - (exp_vol - exp_maker)) < D("0.0001"),
+          f"maker={st['maker_volume']} taker={st['taker_volume']}")
+    check("Arena points tally from trade reports (duplicate reports ignored)",
+          abs(st["points"] - exp_pts) < D("0.001"), f"{st['points']} vs {exp_pts}")
+    n1 = eng.store.get_order("n1")
+    check("filled order without trade reports falls back to taker", n1["liquidity"] == "taker")
+
+    await eng.sync_live_fills()
+    await eng.sync_live_fills()
+    st2 = await eng.stats()
+    check("repeated syncs do not duplicate fills/volume/points",
+          st2["fills"] == 4 and st2["volume"] == st["volume"] and st2["points"] == st["points"],
+          f"fills={st2['fills']}")
+
+    # Fresh DB again (simulates a redeploy wipe) gives the same totals.
+    store_b = Store(os.path.join(tmp, "b.db"))
+    eng_b = Engine(FakeClient(orders, reports), store_b.for_user(7006058041), dry_run_default=False)
+    eng_b.mode = "live"
+    st_b = await eng_b.stats()
+    check("after a DB wipe, resync reproduces identical volume and points",
+          st_b["fills"] == 4 and abs(st_b["volume"] - st["volume"]) < D("1e-9") and abs(st_b["points"] - st["points"]) < D("1e-9"))
+
+    txt = await bot.volume_text(eng)
+    check("/volume renders maker/taker split (maker_share imported)", "Maker:" in txt and "Taker:" in txt)
+    check("/volume shows the synced Arena points", f"{st['points']:,.1f}" in txt, txt[:300])
+
+    # Trade report endpoint down: fallback must not treat a rested order as maker.
+    store_c = Store(os.path.join(tmp, "c.db"))
+    eng_c = Engine(FakeClient(orders, [], fail_reports=True), store_c.for_user(7006058041), dry_run_default=False)
+    eng_c.mode = "live"
+    st_c = await eng_c.stats()
+    mc = eng_c.store.get_order("m1")
+    check("reports unavailable: rested partial fill still counted as taker", mc["liquidity"] == "taker" and
+          st_c["maker_volume"] == 0, f"{mc['liquidity']} maker={st_c['maker_volume']}")
+
+    # Owner routing survives a DB wipe when OWNER_TELEGRAM_USER_ID is pinned.
+    old_owner = os.environ.get("OWNER_TELEGRAM_USER_ID")
+    old_allowed = os.environ.get("ALLOWED_TELEGRAM_USER_IDS")
+    try:
+        os.environ["OWNER_TELEGRAM_USER_ID"] = "7006058041"
+        os.environ.pop("ALLOWED_TELEGRAM_USER_IDS", None)
+        fresh = Store(os.path.join(tmp, "fresh.db"))
+        check("pinned OWNER_TELEGRAM_USER_ID identifies owner on an empty DB", bot.is_owner(fresh, 7006058041))
+        fresh.close()
+    finally:
+        if old_owner is None:
+            os.environ.pop("OWNER_TELEGRAM_USER_ID", None)
+        else:
+            os.environ["OWNER_TELEGRAM_USER_ID"] = old_owner
+        if old_allowed is not None:
+            os.environ["ALLOWED_TELEGRAM_USER_IDS"] = old_allowed
+    for s_ in (store, store_b, store_c):
+        s_.close()
+
+
+async def main() -> int:
+    test_rules()
+    client = TrueMarketsClient(None)
+    try:
+        await test_live(client)
+        test_signing()
+        await test_dry_run(client)
+    finally:
+        await client.close()
+    await test_bot()
+    await test_trade_report_sync()
+    passed = sum(1 for _, ok, _ in RESULTS if ok)
+    print(f"\n==== {passed}/{len(RESULTS)} checks passed ====")
+    for n, ok, d in RESULTS:
+        if not ok:
+            print("FAILED:", n, d)
+    return 0 if passed == len(RESULTS) else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(asyncio.run(main()))
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+        sys.exit(2)
+
