@@ -1,4 +1,4 @@
-"""SQLite storage (WAL mode) for per-user orders, fills, auto cycles, settings and encrypted API keys."""
+"""SQLite storage (WAL mode) for per-user orders, fills, auto cycles, persisted loops, settings and encrypted API keys."""
 from __future__ import annotations
 
 import base64
@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS orders (
   avg_price TEXT,
   fee TEXT NOT NULL DEFAULT '0',
   status TEXT NOT NULL,            -- active | complete | canceled | failed
-  liquidity TEXT,                  -- maker | taker
+  liquidity TEXT,                  -- maker | taker | mixed
   source TEXT NOT NULL DEFAULT 'manual',  -- manual | auto
   realized_pnl TEXT,
   points TEXT,
@@ -58,6 +58,22 @@ CREATE TABLE IF NOT EXISTS users (
   connected_at REAL NOT NULL,
   updated_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS auto_loops (
+  user_id TEXT NOT NULL,
+  symbol TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  usd_per_trade TEXT NOT NULL,
+  delay_sec REAL NOT NULL,
+  max_cycles INTEGER NOT NULL DEFAULT 0,
+  cycles_done INTEGER NOT NULL DEFAULT 0,
+  strategy TEXT NOT NULL DEFAULT 'maker',
+  position_qty TEXT NOT NULL DEFAULT '0',
+  buy_price TEXT,
+  chat_id TEXT,
+  active INTEGER NOT NULL DEFAULT 1,
+  updated_at REAL NOT NULL,
+  PRIMARY KEY (user_id, symbol)
+);
 """
 
 
@@ -71,6 +87,7 @@ def _fernet(secret: str) -> Fernet:
 class Store:
     def __init__(self, path: str | Path):
         self.path = str(path)
+        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self.conn = sqlite3.connect(self.path, check_same_thread=False, timeout=30)
         self.conn.row_factory = sqlite3.Row
@@ -91,6 +108,7 @@ class Store:
             self.conn.execute("ALTER TABLE orders ADD COLUMN maker_notional TEXT")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_user_mode ON orders(user_id, mode, created_at)")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_cycles_user_mode ON cycles(user_id, mode, id)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_auto_loops_active ON auto_loops(active, user_id)")
 
     def close(self) -> None:
         with self._lock:
@@ -123,28 +141,104 @@ class Store:
                 (uid, str(key_id), token, now, now))
             self.conn.commit()
 
-    def load_user_key(self, user_id: int | str, secret: str) -> tuple[str, str] | None:
+    def load_user_key(self, user_id: int | str, secret: str,
+                      fallback_secret: str | None = None) -> tuple[str, str] | None:
+        """Decrypt a user's stored key with `secret`.
+
+        If decryption fails and `fallback_secret` is provided (e.g. legacy bot-token-derived key),
+        decrypt with `fallback_secret` and automatically re-encrypt in place using `secret`.
+        """
         uid = str(user_id)
         with self._lock:
             row = self.conn.execute("SELECT key_id, encrypted_key FROM users WHERE user_id=?", (uid,)).fetchone()
         if not row:
             return None
+        enc = row["encrypted_key"].encode("ascii")
         try:
-            raw = _fernet(secret).decrypt(row["encrypted_key"].encode("ascii")).decode("utf-8")
+            raw = _fernet(secret).decrypt(enc).decode("utf-8")
+            return row["key_id"], raw
         except InvalidToken:
+            if fallback_secret and fallback_secret != secret:
+                try:
+                    raw = _fernet(fallback_secret).decrypt(enc).decode("utf-8")
+                except InvalidToken:
+                    return None
+                # Transparently migrate legacy encrypted record to the dedicated secret.
+                self.save_user_key(uid, row["key_id"], raw, secret)
+                return row["key_id"], raw
             return None
-        return row["key_id"], raw
 
     def has_user_key(self, user_id: int | str) -> bool:
         with self._lock:
             row = self.conn.execute("SELECT 1 FROM users WHERE user_id=?", (str(user_id),)).fetchone()
         return row is not None
 
+    def list_user_ids_with_keys(self) -> list[str]:
+        with self._lock:
+            rows = self.conn.execute("SELECT user_id FROM users ORDER BY connected_at ASC").fetchall()
+        return [str(r["user_id"]) for r in rows]
+
     def delete_user_key(self, user_id: int | str) -> bool:
         with self._lock:
             cur = self.conn.execute("DELETE FROM users WHERE user_id=?", (str(user_id),))
             self.conn.commit()
             return cur.rowcount > 0
+
+    # persisted auto loops
+    def upsert_auto_loop(self, user_id: int | str, symbol: str, mode: str, usd_per_trade: str,
+                         delay_sec: float, max_cycles: int = 0, cycles_done: int = 0,
+                         strategy: str = "maker", position_qty: str = "0",
+                         buy_price: str | None = None, chat_id: int | str | None = None,
+                         active: int = 1) -> None:
+        now = time.time()
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO auto_loops(user_id,symbol,mode,usd_per_trade,delay_sec,max_cycles,cycles_done,"
+                "strategy,position_qty,buy_price,chat_id,active,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(user_id,symbol) DO UPDATE SET "
+                "mode=excluded.mode, usd_per_trade=excluded.usd_per_trade, delay_sec=excluded.delay_sec, "
+                "max_cycles=excluded.max_cycles, cycles_done=excluded.cycles_done, strategy=excluded.strategy, "
+                "position_qty=excluded.position_qty, buy_price=excluded.buy_price, chat_id=excluded.chat_id, "
+                "active=excluded.active, updated_at=excluded.updated_at",
+                (str(user_id), symbol.upper(), mode, str(usd_per_trade), float(delay_sec), int(max_cycles),
+                 int(cycles_done), str(strategy), str(position_qty),
+                 str(buy_price) if buy_price is not None else None,
+                 str(chat_id) if chat_id is not None else None, int(active), now))
+            self.conn.commit()
+
+    def delete_auto_loop(self, user_id: int | str, symbol: str) -> bool:
+        with self._lock:
+            cur = self.conn.execute("DELETE FROM auto_loops WHERE user_id=? AND symbol=?",
+                                    (str(user_id), symbol.upper()))
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    def save_auto_loop(self, symbol: str, *, mode: str, usd_per_trade: str, delay_sec: float,
+                       max_cycles: int = 0, cycles_done: int = 0, strategy: str = "maker",
+                       position_qty: str = "0", buy_price: str | None = None,
+                       chat_id: int | str | None = None, active: int = 1,
+                       user_id: int | str = "0") -> None:
+        self.upsert_auto_loop(user_id, symbol, mode, usd_per_trade, delay_sec, max_cycles,
+                              cycles_done, strategy, position_qty, buy_price, chat_id, active)
+
+    def remove_auto_loop(self, symbol: str, user_id: int | str = "0") -> bool:
+        return self.delete_auto_loop(user_id, symbol)
+
+    def get_auto_loops(self, active_only: bool = False, user_id: int | str = "0") -> list[dict]:
+        return self.list_auto_loops(user_id=user_id, active_only=active_only)
+
+    def list_auto_loops(self, user_id: int | str | None = None, active_only: bool = False) -> list[dict]:
+        q = "SELECT * FROM auto_loops WHERE 1=1"
+        args: list = []
+        if user_id is not None:
+            q += " AND user_id=?"
+            args.append(str(user_id))
+        if active_only:
+            q += " AND active=1"
+        q += " ORDER BY updated_at ASC"
+        with self._lock:
+            return [dict(r) for r in self.conn.execute(q, args).fetchall()]
 
     # orders
     def insert_order(self, **o) -> None:
@@ -262,6 +356,32 @@ class UserStore:
 
     def set_setting(self, key: str, value: str) -> None:
         self._store.set_setting(self._k(key), value)
+
+    def upsert_auto_loop(self, symbol: str, mode: str, usd_per_trade: str, delay_sec: float,
+                         max_cycles: int = 0, cycles_done: int = 0, strategy: str = "maker",
+                         position_qty: str = "0", buy_price: str | None = None,
+                         chat_id: int | str | None = None, active: int = 1) -> None:
+        self._store.upsert_auto_loop(self.user_id, symbol, mode, usd_per_trade, delay_sec,
+                                     max_cycles, cycles_done, strategy, position_qty, buy_price, chat_id, active)
+
+    def delete_auto_loop(self, symbol: str) -> bool:
+        return self._store.delete_auto_loop(self.user_id, symbol)
+
+    def save_auto_loop(self, symbol: str, *, mode: str, usd_per_trade: str, delay_sec: float,
+                       max_cycles: int = 0, cycles_done: int = 0, strategy: str = "maker",
+                       position_qty: str = "0", buy_price: str | None = None,
+                       chat_id: int | str | None = None, active: int = 1) -> None:
+        self._store.upsert_auto_loop(self.user_id, symbol, mode, usd_per_trade, delay_sec,
+                                     max_cycles, cycles_done, strategy, position_qty, buy_price, chat_id, active)
+
+    def remove_auto_loop(self, symbol: str) -> bool:
+        return self._store.delete_auto_loop(self.user_id, symbol)
+
+    def get_auto_loops(self, active_only: bool = False) -> list[dict]:
+        return self._store.list_auto_loops(user_id=self.user_id, active_only=active_only)
+
+    def list_auto_loops(self, active_only: bool = False) -> list[dict]:
+        return self._store.list_auto_loops(user_id=self.user_id, active_only=active_only)
 
     def insert_order(self, **o) -> None:
         o["user_id"] = self.user_id

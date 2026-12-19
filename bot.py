@@ -62,6 +62,61 @@ def is_public_mode() -> bool:
     return env_bool("PUBLIC_MODE", True)
 
 
+class KeyRateLimitError(AuthError):
+    def __init__(self, retry_after: int):
+        self.retry_after = max(1, int(retry_after))
+        super().__init__(f"Too many API key attempts. Please wait {self.retry_after}s before trying again.")
+
+
+class KeyRateLimiter:
+    """Per-user sliding-window + cooldown rate limiter for API key submission/validation attempts."""
+
+    def __init__(self, max_attempts: int = 5, window_sec: float = 300.0, cooldown_sec: float = 300.0,
+                 clock=time.monotonic):
+        self.max_attempts = max(1, int(max_attempts))
+        self.window_sec = float(window_sec)
+        self.cooldown_sec = float(cooldown_sec)
+        self._clock = clock
+        self._attempts: dict[int, list[float]] = {}
+        self._blocked_until: dict[int, float] = {}
+
+    def check_and_record(self, user_id: int) -> None:
+        now = self._clock()
+        until = self._blocked_until.get(user_id, 0.0)
+        if now < until:
+            raise KeyRateLimitError(int(until - now) + 1)
+        hist = [t for t in self._attempts.get(user_id, []) if now - t < self.window_sec]
+        if len(hist) >= self.max_attempts:
+            self._blocked_until[user_id] = now + self.cooldown_sec
+            self._attempts[user_id] = hist
+            raise KeyRateLimitError(int(self.cooldown_sec))
+        hist.append(now)
+        self._attempts[user_id] = hist
+
+
+def get_encryption_secrets(application: Application) -> tuple[str, str | None]:
+    """Return (primary_secret, legacy_fallback_secret) for encrypting/decrypting user API keys.
+
+    Uses dedicated KEY_ENCRYPTION_SECRET when configured, with the Telegram bot token as a
+    one-way migration fallback for previously encrypted records.
+    """
+    dedicated = (application.bot_data.get("key_encryption_secret")
+                 or os.environ.get("KEY_ENCRYPTION_SECRET", "")).strip()
+    token = (application.bot_data.get("token") or "").strip()
+    if dedicated:
+        fallback = token if (token and token != dedicated) else None
+        return dedicated, fallback
+    if token and not application.bot_data.get("_warned_legacy_enc"):
+        application.bot_data["_warned_legacy_enc"] = True
+        log.warning("KEY_ENCRYPTION_SECRET is not set; falling back to bot token for key encryption. "
+                    "Set KEY_ENCRYPTION_SECRET in production so token rotation does not break saved keys.")
+    return token, None
+
+
+def strategy_label(strategy: str) -> str:
+    return "🎯 Maker-First (3× pts)" if strategy == "maker" else "⚡ Taker / Fast"
+
+
 def owner_user_id(store: Store) -> int | None:
     raw = os.environ.get("OWNER_TELEGRAM_USER_ID", "").strip()
     if raw.isdigit():
@@ -188,7 +243,9 @@ def auto_running_rows(engine: Engine) -> list[list[InlineKeyboardButton]]:
 
 
 def auto_market_keyboard(engine: Engine) -> InlineKeyboardMarkup:
-    rows, row = [], []
+    strat = engine.auto_strategy()
+    rows = [[InlineKeyboardButton(f"Execution: {strategy_label(strat)} (switch)", callback_data="amode:toggle")]]
+    row = []
     for sym in AUTO_MARKETS:
         row.append(InlineKeyboardButton(sym, callback_data=f"am:{sym}"))
         if len(row) == 4:
@@ -219,9 +276,11 @@ def auto_delay_keyboard(sym: str, amt: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-def auto_confirm_keyboard(sym: str, amt: str, delay: str) -> InlineKeyboardMarkup:
+def auto_confirm_keyboard(sym: str, amt: str, delay: str, engine: Engine | None = None) -> InlineKeyboardMarkup:
+    strat = engine.auto_strategy() if engine is not None else "maker"
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("▶️ Start Auto Trade", callback_data=f"ag:{sym}:{amt}:{delay}")],
+        [InlineKeyboardButton(f"Mode: {strategy_label(strat)} (switch)", callback_data=f"amode:confirm:{sym}:{amt}:{delay}")],
         [InlineKeyboardButton("⬅️ Delay", callback_data=f"as:{sym}:{amt}"),
          InlineKeyboardButton("❌ Cancel", callback_data="menu")],
     ])
@@ -241,14 +300,20 @@ def delay_label(sec) -> str:
 
 
 def auto_menu_text(engine: Engine) -> str:
-    text = (f"<b>🤖 Auto Trade</b> · {mode_tag(engine)}\n\n"
-            "The bot trades by itself: limit <b>buy at the live ask</b> → hold for the delay → "
-            "limit <b>sell at the live bid</b> → repeat until you tap 🛑 Stop Auto.\n\n"
+    strat = engine.auto_strategy()
+    if strat == "maker":
+        flow = ("passive limit <b>buy at best bid</b> (never crossing ask) → hold → "
+                "passive limit <b>sell at best ask</b> (3× Arena maker points, auto-requoting on BBO drift)")
+    else:
+        flow = "limit <b>buy at the live ask</b> → hold for the delay → limit <b>sell at the live bid</b>"
+    text = (f"<b>🤖 Auto Trade</b> · {mode_tag(engine)}\n"
+            f"Execution: <b>{strategy_label(strat)}</b>\n\n"
+            f"The bot trades by itself: {flow} → repeat until you tap 🛑 Stop Auto.\n\n"
             "<b>Step 1/3:</b> pick a market 👇")
     jobs = engine.auto_status()
     if jobs:
         text += "\n\n" + auto_status_text(engine)
-    text += "\n\nOr type: <code>/auto TSLAC 10 120</code> (symbol, USD per trade, delay seconds)"
+    text += "\n\nOr type: <code>/auto TSLAC 10 120</code> or <code>/auto mode maker|taker</code>"
     return text
 
 
@@ -523,7 +588,8 @@ def auto_status_text(engine: Engine) -> str:
         lines.append("None running.")
     for j in jobs:
         mc = j["max_cycles"] or "∞"
-        lines.append(f"{esc(j['symbol'])}: {usd(j['usd'])}/trade · delay {int(j['delay'])}s · cycles {j['done']}/{mc} · {esc(j['state'])}")
+        st_tag = "maker" if j.get("strategy", "maker") == "maker" else "taker"
+        lines.append(f"{esc(j['symbol'])} ({st_tag}): {usd(j['usd'])}/trade · delay {int(j['delay'])}s · cycles {j['done']}/{mc} · {esc(j['state'])}")
     if engine.kill_switch:
         lines.append("🛑 Kill switch is active (cleared by /auto start).")
     recent = engine.store.list_cycles(engine.mode, 5)
@@ -563,21 +629,26 @@ def get_user_engine(application: Application, user_id: int) -> Engine:
         return engines[user_id]
     shared: TrueMarketsClient = application.bot_data["shared_client"]
     base_url = shared.base_url
-    token = application.bot_data.get("token", "")
+    primary_secret, fallback_secret = get_encryption_secrets(application)
     auth = None
-    dry_default = True
-    if token:
-        saved = store.load_user_key(user_id, token)
+    user_store = store.for_user(user_id)
+    if primary_secret:
+        saved = store.load_user_key(user_id, primary_secret, fallback_secret=fallback_secret)
         if saved:
             try:
                 key_id, priv_key = parse_key_bundle(json.loads(saved[1]))
                 auth = TrueMarketsAuth(key_id, priv_key, base_url)
-                dry_default = False
             except Exception as exc:  # noqa: BLE001
                 log.warning("could not restore saved key for user %s: %s", user_id, type(exc).__name__)
+    # Public BYO-key users must explicitly confirm live mode before trading real funds.
+    live_confirmed = user_store.get_setting("live_confirmed") == "1"
+    if not live_confirmed and user_store.get_setting("mode") == "live":
+        user_store.set_setting("mode", "dry")
     client = TrueMarketsClient(auth, base_url, shared_market=shared)
-    eng = Engine(client, store.for_user(user_id), dry_run_default=dry_default,
+    eng = Engine(client, user_store, dry_run_default=True,
                  fill_timeout=owner_engine.fill_timeout, poll_interval=owner_engine.poll_interval)
+    if not live_confirmed:
+        eng.mode = "dry"
     _attach_user_notify(application, eng, owner=False)
     engines[user_id] = eng
     return eng
@@ -737,12 +808,15 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def start_auto_and_reply(update: Update, engine: Engine, sym: str, amount: Decimal, delay: float,
-                              max_cycles: int = 0):
-    job = await engine.auto_start(sym, amount, delay, max_cycles, update.effective_chat.id)
+                              max_cycles: int = 0, strategy: str | None = None):
+    job = await engine.auto_start(sym, amount, delay, max_cycles, update.effective_chat.id, strategy=strategy)
+    cycle_desc = ("passive maker buy at best bid → hold → passive maker sell at best ask (3× pts)"
+                  if job.strategy == "maker" else "limit buy at live ask → hold → limit sell at live bid")
     await reply(update, f"🤖 <b>Auto Trade started: {esc(job.symbol)}</b> · {mode_tag(engine)}\n"
+                        f"Mode: <b>{strategy_label(job.strategy)}</b>\n"
                         f"{usd(job.usd_per_trade)} per trade · delay {delay_label(job.delay_sec)} · "
                         f"max cycles {job.max_cycles or '∞'}\n"
-                        "Each cycle: limit buy at live ask → hold → limit sell at live bid.\n"
+                        f"Each cycle: {cycle_desc}.\n"
                         "You'll get an update after every buy and every completed cycle.\n\n"
                         "Tap 🛑 Stop Auto to stop.",
                 auto_running_keyboard(engine))
@@ -772,16 +846,26 @@ async def cmd_auto(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         + "\n" + auto_status_text(engine), auto_running_keyboard(engine))
         elif sub == "status":
             await reply(update, auto_status_text(engine), auto_running_keyboard(engine))
+        elif sub == "mode":
+            if len(args) < 2:
+                await reply(update, f"Current Auto Trade mode: <b>{strategy_label(engine.auto_strategy())}</b>\n"
+                                    "Use <code>/auto mode maker</code> or <code>/auto mode taker</code>.",
+                            auto_market_keyboard(engine))
+            else:
+                s = engine.set_auto_strategy(args[1])
+                await reply(update, f"✅ Auto Trade execution set to <b>{strategy_label(s)}</b>.",
+                            auto_market_keyboard(engine))
         else:
             if sub == "start":
                 args = args[1:]
             if len(args) < 2:
-                await reply(update, auto_menu_text(engine) + "\n\nUsage: /auto &lt;symbol&gt; &lt;usd&gt; [delay_sec] [max_cycles]",
+                await reply(update, auto_menu_text(engine) + "\n\nUsage: /auto &lt;symbol&gt; &lt;usd&gt; [delay_sec] [max_cycles] [maker|taker]",
                             auto_market_keyboard(engine))
                 return
             delay = parse_delay(args[2]) if len(args) > 2 else 120.0
             max_cycles = int(args[3]) if len(args) > 3 else 0
-            await start_auto_and_reply(update, engine, args[0], to_dec(args[1], "usd_per_trade"), delay, max_cycles)
+            strat = args[4] if len(args) > 4 else None
+            await start_auto_and_reply(update, engine, args[0], to_dec(args[1], "usd_per_trade"), delay, max_cycles, strategy=strat)
     except (TradeError, TMError, ValueError) as exc:
         await reply(update, "❌ " + esc(exc), auto_market_keyboard(engine))
 
@@ -798,6 +882,25 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if held:
         text += f"\n⚠️ Still held from a loop: {esc(held)}"
     await update.effective_message.reply_text(text, reply_markup=menu_for(context, update, engine), parse_mode=ParseMode.HTML)
+
+
+def live_confirm_prompt(engine: Engine, intro: str = "") -> tuple[str, InlineKeyboardMarkup]:
+    lim = engine.limits()
+    header = (intro + "\n\n") if intro else ""
+    text = (
+        f"{header}⚠️ <b>Confirm LIVE trading?</b>\n"
+        "Orders will execute with <b>real funds</b> on your True Markets account.\n\n"
+        f"<b>Active safety caps:</b>\n"
+        f"• Max order: {usd(lim['max_order'])}\n"
+        f"• Max daily volume: {usd(lim['max_vol'])}\n"
+        f"• Max daily loss: {usd(lim['max_loss'])}\n\n"
+        "You stay in 🧪 DRY-RUN until you tap <b>✅ Yes, trade real funds</b>."
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Yes, trade real funds", callback_data="live:yes"),
+         InlineKeyboardButton("🧪 Stay in Dry-Run", callback_data="live:no")],
+    ])
+    return text, kb
 
 
 async def cmd_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -826,9 +929,8 @@ async def cmd_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as exc:  # noqa: BLE001
             await reply(update, f"❌ API key check failed ({esc(type(exc).__name__)}). Live mode not enabled.")
             return
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Yes, trade real funds", callback_data="live:yes"),
-                                    InlineKeyboardButton("Cancel", callback_data="live:no")]])
-        await reply(update, "⚠️ <b>Switch to LIVE mode?</b>\nOrders will use real funds on your True Markets account.", kb)
+        text, kb = live_confirm_prompt(engine)
+        await reply(update, text, kb)
         return
     await reply(update, "Usage: /mode [dry|live]")
 
@@ -908,6 +1010,7 @@ async def disconnect_user(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             pass
     removed = store.delete_user_key(uid)
     new_engine = get_user_engine(context.application, uid)
+    new_engine.store.set_setting("live_confirmed", "0")
     new_engine.store.set_setting("mode", "dry")
     new_engine.mode = "dry"
     extra = f" Stopped loops: {', '.join(stopped)}." if stopped else ""
@@ -940,12 +1043,19 @@ def _decode_key_payload(raw_text: str) -> tuple[str, dict]:
 
 
 async def connect_user_key_raw(application: Application, user_id: int, chat_id: int, raw_text: str,
-                               validate_remote: bool = True) -> tuple[Engine, str]:
-    """Validate, encrypt, save, and activate a user's True Markets API key. Never logs key material."""
+                               validate_remote: bool = True, check_rate_limit: bool = True) -> tuple[Engine, str]:
+    """Validate, encrypt, save, and link a user's True Markets API key. Never logs key material.
+
+    Stays in DRY-RUN until the user explicitly confirms live trading via live:yes.
+    """
+    if check_rate_limit:
+        limiter: KeyRateLimiter | None = application.bot_data.get("key_rate_limiter")
+        if limiter is not None:
+            limiter.check_and_record(user_id)
     store: Store = application.bot_data["store"]
     owner_engine: Engine = application.bot_data["owner_engine"]
     shared: TrueMarketsClient = application.bot_data["shared_client"]
-    token: str = application.bot_data.get("token", "")
+    primary_secret, _ = get_encryption_secrets(application)
     key_id, bundle = _decode_key_payload(raw_text)
     key_id, priv_key = parse_key_bundle(bundle)
     auth = TrueMarketsAuth(key_id, priv_key, shared.base_url)
@@ -958,7 +1068,7 @@ async def connect_user_key_raw(application: Application, user_id: int, chat_id: 
             await test_client.close()
             raise AuthError(f"True Markets rejected this API key ({type(exc).__name__}).") from exc
     canonical = json.dumps(bundle, separators=(",", ":"))
-    store.save_user_key(user_id, key_id, canonical, token)
+    store.save_user_key(user_id, key_id, canonical, primary_secret)
     engines: dict[int, Engine] = application.bot_data.setdefault("engines", {})
     old = engines.pop(user_id, None)
     if old is not None:
@@ -972,8 +1082,9 @@ async def connect_user_key_raw(application: Application, user_id: int, chat_id: 
             pass
     user_store = store.for_user(user_id)
     user_store.set_setting("notify_chat_id", str(chat_id))
-    user_store.set_setting("mode", "live")
-    eng = Engine(test_client, user_store, dry_run_default=False,
+    user_store.set_setting("live_confirmed", "0")
+    user_store.set_setting("mode", "dry")
+    eng = Engine(test_client, user_store, dry_run_default=True,
                  fill_timeout=owner_engine.fill_timeout, poll_interval=owner_engine.poll_interval)
     _attach_user_notify(application, eng, owner=False)
     engines[user_id] = eng
@@ -1029,11 +1140,18 @@ async def on_key_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         engine, key_id = await connect_user_key_raw(context.application, uid, update.effective_chat.id, raw_text)
         context.user_data["awaiting_key"] = False
+        intro = (f"✅ <b>API Key connected!</b> (key <code>{esc(key_id[:8])}…</code>)\n"
+                 f"Mode: {mode_tag(engine)}\n"
+                 "Your key message was deleted and stored encrypted. Use /disconnect anytime to remove it.")
+        confirm_text, confirm_kb = live_confirm_prompt(engine, intro=intro)
         await update.effective_chat.send_message(
-            f"✅ <b>API Key connected!</b> (key <code>{esc(key_id[:8])}…</code>)\n"
-            f"Mode: {mode_tag(engine)}\n"
-            "Your key message was deleted and stored encrypted. Use /disconnect anytime to remove it.",
-            reply_markup=menu_for(context, update, engine),
+            confirm_text,
+            reply_markup=confirm_kb,
+            parse_mode=ParseMode.HTML)
+    except KeyRateLimitError as exc:
+        await update.effective_chat.send_message(
+            f"⏳ <b>Rate limit reached:</b> {esc(exc)}",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Menu", callback_data="menu")]]),
             parse_mode=ParseMode.HTML)
     except AuthError as exc:
         await update.effective_chat.send_message(
@@ -1146,16 +1264,40 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await reply(update, f"<b>🤖 Auto Trade {esc(sym)}</b> · $" + f"{esc(amt)} per trade\n\n"
                                 "<b>Step 3/3:</b> pick how long to hold between buy and sell 👇",
                         auto_delay_keyboard(sym, amt))
-        elif data.startswith("ad:"):
-            _, sym, amt, delay = data.split(":")
+        elif data == "amode:toggle":
+            next_strat = "taker" if engine.auto_strategy() == "maker" else "maker"
+            engine.set_auto_strategy(next_strat)
+            await reply(update, auto_menu_text(engine), auto_market_keyboard(engine))
+        elif data.startswith("amode:confirm:"):
+            _, _, sym, amt, delay = data.split(":")
+            next_strat = "taker" if engine.auto_strategy() == "maker" else "maker"
+            engine.set_auto_strategy(next_strat)
+            strat = engine.auto_strategy()
+            cycle_line = ("passive limit buy at best bid → hold → passive limit sell at best ask (3× pts)"
+                          if strat == "maker" else "limit buy at the live ask → hold → limit sell at the live bid")
             await reply(update, f"<b>🤖 Confirm Auto Trade</b> · {mode_tag(engine)}\n\n"
                                 f"Market: <b>{esc(sym)}</b>\nSize: <b>$" + f"{esc(amt)}</b> per trade\n"
                                 f"Hold: <b>{delay_label(delay)}</b> between buy and sell\n"
+                                f"Execution: <b>{strategy_label(strat)}</b>\n"
                                 f"Cycles: until you stop\n\n"
-                                "Each cycle: limit buy at the live ask → hold → limit sell at the live bid.\n"
+                                f"Each cycle: {cycle_line}.\n"
                                 + ("⚠️ LIVE: this uses real funds.\n" if not engine.is_dry else "")
                                 + "\nTap ▶️ Start Auto Trade to begin.",
-                        auto_confirm_keyboard(sym, amt, delay))
+                        auto_confirm_keyboard(sym, amt, delay, engine))
+        elif data.startswith("ad:"):
+            _, sym, amt, delay = data.split(":")
+            strat = engine.auto_strategy()
+            cycle_line = ("passive limit buy at best bid → hold → passive limit sell at best ask (3× pts)"
+                          if strat == "maker" else "limit buy at the live ask → hold → limit sell at the live bid")
+            await reply(update, f"<b>🤖 Confirm Auto Trade</b> · {mode_tag(engine)}\n\n"
+                                f"Market: <b>{esc(sym)}</b>\nSize: <b>$" + f"{esc(amt)}</b> per trade\n"
+                                f"Hold: <b>{delay_label(delay)}</b> between buy and sell\n"
+                                f"Execution: <b>{strategy_label(strat)}</b>\n"
+                                f"Cycles: until you stop\n\n"
+                                f"Each cycle: {cycle_line}.\n"
+                                + ("⚠️ LIVE: this uses real funds.\n" if not engine.is_dry else "")
+                                + "\nTap ▶️ Start Auto Trade to begin.",
+                        auto_confirm_keyboard(sym, amt, delay, engine))
         elif data.startswith("ag:"):
             _, sym, amt, delay = data.split(":")
             await start_auto_and_reply(update, engine, sym, D(amt), float(delay), 0)
@@ -1181,8 +1323,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 store.set_setting("owner_id", str(update.effective_user.id))
                 await reply(update, f"🔒 Locked to user ID <code>{update.effective_user.id}</code>.", menu)
         elif data == "live:yes":
-            engine.set_mode("live")
-            await reply(update, "🔴 LIVE mode enabled. Real funds will be used.", menu_for(context, update, engine))
+            if not engine.client.has_key:
+                await reply(update, "🔑 Connect your API key first with /connect before enabling LIVE mode.", menu)
+            else:
+                engine.store.set_setting("live_confirmed", "1")
+                engine.set_mode("live")
+                await reply(update, "🔴 LIVE mode enabled. Real funds will be used.", menu_for(context, update, engine))
         elif data == "live:no":
             await reply(update, f"Kept {mode_tag(engine)}.", menu)
     except (TradeError, TMError) as exc:
@@ -1208,6 +1354,100 @@ COMMANDS = {
 }
 
 
+async def restore_persisted_state(application: Application) -> dict:
+    """Restore persisted kill-switch awareness and auto loops for owner and public users on startup."""
+    store: Store = application.bot_data["store"]
+    owner_engine: Engine = application.bot_data["owner_engine"]
+    oid = owner_user_id(store)
+    results: dict[str, dict] = {}
+
+    owner_res = await owner_engine.resume_persisted_loops()
+    results[str(oid if oid is not None else "0")] = owner_res
+    if owner_res["resumed"]:
+        syms = ", ".join(f"{r['symbol']} ({r['strategy']})" for r in owner_res["resumed"])
+        await owner_engine.say(f"♻️ Resumed persisted auto loop(s) after restart: {syms}")
+    if owner_res["blocked_by_kill_switch"]:
+        syms = ", ".join(r["symbol"] for r in owner_res["blocked_by_kill_switch"])
+        await owner_engine.say(f"🛑 Kill switch is active after restart — did not resume: {syms}")
+    if owner_res["held_alerts"]:
+        syms = ", ".join(f"{r['symbol']} ({fmt(r['position_qty'])})" for r in owner_res["held_alerts"])
+        await owner_engine.say(f"⚠️ Unclosed loop position(s) found after restart: {syms}. Check /positions.")
+
+    if is_public_mode():
+        persisted_uids = {str(r["user_id"]) for r in store.list_auto_loops(active_only=False)}
+        owner_str = str(oid) if oid is not None else "0"
+        for uid_str in persisted_uids:
+            if uid_str in (owner_str, "0") or not uid_str.isdigit():
+                continue
+            eng = get_user_engine(application, int(uid_str))
+            res = await eng.resume_persisted_loops()
+            results[uid_str] = res
+            if res["resumed"]:
+                syms = ", ".join(f"{r['symbol']} ({r['strategy']})" for r in res["resumed"])
+                await eng.say(f"♻️ Resumed persisted auto loop(s) after restart: {syms}")
+            if res["blocked_by_kill_switch"]:
+                syms = ", ".join(r["symbol"] for r in res["blocked_by_kill_switch"])
+                await eng.say(f"🛑 Kill switch is active after restart — did not resume: {syms}")
+            if res["held_alerts"]:
+                syms = ", ".join(f"{r['symbol']} ({fmt(r['position_qty'])})" for r in res["held_alerts"])
+                await eng.say(f"⚠️ Unclosed loop position(s) found after restart: {syms}. Check /positions.")
+    return results
+
+
+async def graceful_shutdown(application: Application, timeout: float = 10.0) -> dict:
+    """Clean SIGTERM/SIGINT shutdown: stop active loops (preserving state), cancel open orders, flush & close."""
+    log.info("graceful shutdown starting...")
+    owner_engine: Engine | None = application.bot_data.get("owner_engine")
+    user_engines: dict[int, Engine] = application.bot_data.get("engines") or {}
+    seen: set[int] = set()
+    engines_to_stop: list[tuple[str, Engine]] = []
+    if owner_engine is not None:
+        seen.add(id(owner_engine))
+        engines_to_stop.append(("owner", owner_engine))
+    for uid, eng in list(user_engines.items()):
+        if id(eng) not in seen:
+            seen.add(id(eng))
+            engines_to_stop.append((str(uid), eng))
+
+    summary: dict[str, dict] = {}
+    for label, eng in engines_to_stop:
+        try:
+            summary[label] = await eng.shutdown(timeout=timeout)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("shutdown failed for engine %s", label)
+            summary[label] = {"error": str(exc)}
+        if label != "owner":
+            try:
+                await eng.client.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    shared: TrueMarketsClient | None = application.bot_data.get("shared_client")
+    if shared is not None:
+        try:
+            await shared.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    health = application.bot_data.get("health_server")
+    if health is not None:
+        try:
+            health.shutdown()
+            health.server_close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    store: Store | None = application.bot_data.get("store")
+    if store is not None:
+        try:
+            store.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    log.info("graceful shutdown complete: %s", summary)
+    return summary
+
+
 def build_app(token: str, engine: Engine, store: Store) -> Application:
     app = Application.builder().token(token).concurrent_updates(True).build()
     app.bot_data["engine"] = engine
@@ -1215,6 +1455,12 @@ def build_app(token: str, engine: Engine, store: Store) -> Application:
     app.bot_data["shared_client"] = engine.client
     app.bot_data["store"] = store
     app.bot_data["token"] = token
+    app.bot_data["key_encryption_secret"] = os.environ.get("KEY_ENCRYPTION_SECRET", "").strip()
+    app.bot_data["key_rate_limiter"] = KeyRateLimiter(
+        max_attempts=int(os.environ.get("KEY_SUBMIT_MAX_ATTEMPTS", "5")),
+        window_sec=float(os.environ.get("KEY_SUBMIT_WINDOW_SEC", "300")),
+        cooldown_sec=float(os.environ.get("KEY_SUBMIT_COOLDOWN_SEC", "300")),
+    )
     app.bot_data["engines"] = {}
     for name, fn in COMMANDS.items():
         app.add_handler(CommandHandler(name, fn))
@@ -1256,9 +1502,19 @@ def build_app(token: str, engine: Engine, store: Store) -> Application:
             ])
         except Exception as exc:  # noqa: BLE001
             log.warning("set_my_commands failed: %s", type(exc).__name__)
-        log.info("bot ready in %s mode (public=%s)", engine.mode, is_public_mode())
+        try:
+            restored = await restore_persisted_state(application)
+            log.info("startup state restore complete: %s", restored)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("startup state restore failed: %s", exc)
+        log.info("bot ready in %s mode (public=%s, strategy=%s)",
+                 engine.mode, is_public_mode(), engine.auto_strategy())
+
+    async def post_shutdown(application: Application):
+        await graceful_shutdown(application)
 
     app.post_init = post_init
+    app.post_shutdown = post_shutdown
     app.add_handler(MessageHandler(filters.COMMAND, remember_chat), group=1)
     return app
 
@@ -1325,10 +1581,16 @@ def main() -> None:
     token = os.environ.get("TRUEMARKET_BOT_TOKEN", "").strip()
     if not token:
         raise SystemExit("TRUEMARKET_BOT_TOKEN is not set")
+    enc_secret = os.environ.get("KEY_ENCRYPTION_SECRET", "").strip()
+    if is_public_mode() and not enc_secret:
+        if os.environ.get("RENDER") and not env_bool("ALLOW_LEGACY_KEY_ENCRYPTION", False):
+            raise SystemExit("KEY_ENCRYPTION_SECRET must be set in production when PUBLIC_MODE=true")
+        log.warning("KEY_ENCRYPTION_SECRET is not set; using legacy bot-token fallback. Set KEY_ENCRYPTION_SECRET in production.")
     engine, store, client = build_engine()
-    start_health_server(engine)
+    health = start_health_server(engine)
     app = build_app(token, engine, store)
-    log.info("starting polling")
+    app.bot_data["health_server"] = health
+    log.info("starting polling (SIGTERM/SIGINT handled cleanly via post_shutdown)")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 

@@ -22,6 +22,7 @@ Notify = Callable[[str], Awaitable[None]]
 
 DEFAULT_LIMITS = {"max_order": D("50"), "max_vol": D("5000"), "max_loss": D("50")}
 FINAL = {"complete", "canceled", "failed"}
+AUTO_STRATEGIES = ("maker", "taker")
 
 
 class TradeError(Exception):
@@ -80,29 +81,42 @@ class AutoJob:
     delay_sec: float
     max_cycles: int
     chat_id: int | None = None
+    strategy: str = "maker"
     cycles_done: int = 0
     state: str = "starting"
     stop_requested: bool = False
+    shutdown_requested: bool = False
     last_error: str | None = None
     stop_reason: str | None = None
     started_at: float = field(default_factory=time.time)
     task: asyncio.Task | None = None
     position_qty: Decimal = D(0)  # filled base qty currently held by this loop
+    buy_price: Decimal | None = None
 
 
 class Engine:
     def __init__(self, client: TrueMarketsClient, store: Store, dry_run_default: bool = True,
-                 fill_timeout: float = 30.0, poll_interval: float = 2.0):
+                 fill_timeout: float = 30.0, poll_interval: float = 2.0,
+                 maker_requote_sec: float | None = None, maker_max_requotes: int | None = None,
+                 maker_fallback_taker: bool | None = None):
         self.client = client
         self.store = store
         self.fill_timeout = fill_timeout
         self.poll_interval = poll_interval
+        self.maker_requote_sec = float(maker_requote_sec if maker_requote_sec is not None
+                                       else os.environ.get("MAKER_REQUOTE_SEC", "10"))
+        self.maker_max_requotes = int(maker_max_requotes if maker_max_requotes is not None
+                                      else os.environ.get("MAKER_MAX_REQUOTES", "3"))
+        if maker_fallback_taker is None:
+            self.maker_fallback_taker = os.environ.get("MAKER_FALLBACK_TAKER", "false").strip().lower() in ("1", "true", "yes", "on")
+        else:
+            self.maker_fallback_taker = bool(maker_fallback_taker)
         self.notify: Notify | None = None
         self._sync_at = 0.0
         self._sync_ok = False
         self._sync_lock = asyncio.Lock()
         self.jobs: dict[str, AutoJob] = {}
-        self.kill_switch = False
+        self.kill_switch = store.get_setting("kill_switch") == "1"
         self._paper_lock = asyncio.Lock()
         saved_mode = store.get_setting("mode")
         if saved_mode in ("dry", "live"):
@@ -143,6 +157,28 @@ class Engine:
         if value <= 0:
             raise TradeError("limit must be positive")
         self.store.set_setting("limit_" + name, str(value))
+
+    def auto_strategy(self) -> str:
+        saved = (self.store.get_setting("auto_strategy") or "").strip().lower()
+        if saved in AUTO_STRATEGIES:
+            return saved
+        env = os.environ.get("AUTO_STRATEGY", "maker").strip().lower()
+        return env if env in AUTO_STRATEGIES else "maker"
+
+    def set_auto_strategy(self, strategy: str) -> str:
+        s = strategy.strip().lower()
+        if s in ("fast", "market", "cross"):
+            s = "taker"
+        elif s in ("passive", "post_only", "post-only"):
+            s = "maker"
+        if s not in AUTO_STRATEGIES:
+            raise TradeError("strategy must be 'maker' or 'taker'")
+        self.store.set_setting("auto_strategy", s)
+        return s
+
+    def set_kill_switch(self, active: bool) -> None:
+        self.kill_switch = bool(active)
+        self.store.set_setting("kill_switch", "1" if self.kill_switch else "0")
 
     async def say(self, text: str) -> None:
         if self.notify:
@@ -406,12 +442,29 @@ class Engine:
         filled = []
         async with self._paper_lock:
             for o in self.store.list_orders(mode="dry", status="active"):
-                try:
-                    last = await self.live_price(o["symbol"])
-                except Exception:  # noqa: BLE001
-                    continue
                 px = D(o["price"])
-                crossed = (o["side"] == "buy" and last <= px) or (o["side"] == "sell" and last >= px)
+                crossed = False
+                try:
+                    q = await self.quote(o["symbol"])
+                except Exception:  # noqa: BLE001
+                    q = None
+                if q:
+                    if o["side"] == "buy":
+                        if q.get("ask") is not None:
+                            crossed = q["ask"] <= px
+                        elif q.get("mid") is not None:
+                            crossed = q["mid"] <= px
+                    else:
+                        if q.get("bid") is not None:
+                            crossed = q["bid"] >= px
+                        elif q.get("mid") is not None:
+                            crossed = q["mid"] >= px
+                else:
+                    try:
+                        last = await self.live_price(o["symbol"])
+                    except Exception:  # noqa: BLE001
+                        continue
+                    crossed = (o["side"] == "buy" and last <= px) or (o["side"] == "sell" and last >= px)
                 if crossed:
                     self._paper_fill(o["id"], px, "maker")
                     filled.append(self.store.get_order(o["id"]))
@@ -427,7 +480,7 @@ class Engine:
     # ---------------- order placement ----------------
     async def place(self, symbol: str, side: str, order_type: str, qty: Decimal | None = None,
                     usd_amount: Decimal | None = None, price: Decimal | None = None,
-                    source: str = "manual", closing: bool = False) -> dict:
+                    source: str = "manual", closing: bool = False, post_only: bool = False) -> dict:
         """Place an order. Returns normalized dict."""
         symbol = symbol.upper().lstrip("$")
         # Warm the independent lookups concurrently (catalog, live book, balances, fill history)
@@ -454,10 +507,10 @@ class Engine:
         price_basis = "explicit"
         if order_type == "limit":
             if price is None:
-                # Default: limit at the current market price on the side that fills now.
-                # A buy is priced at the best ask, a sell at the best bid, so the limit
-                # crosses the live book instead of resting away from it.
-                if side == "buy" and q["ask"]:
+                if post_only:
+                    px = rules.maker_price(side, q["bid"], q["ask"], last)
+                    price_basis = "maker bid" if side == "buy" else "maker ask"
+                elif side == "buy" and q["ask"]:
                     px = rules.round_price(q["ask"], "sell")
                     price_basis = "best ask"
                 elif side == "sell" and q["bid"]:
@@ -467,7 +520,13 @@ class Engine:
                     px = rules.round_price(last, "sell" if side == "buy" else "buy")
                     price_basis = "mid" if q["source"] == "book" else "reference price"
             else:
-                px = rules.round_price(price, "nearest")
+                px = rules.round_price(price, "buy" if (post_only and side == "buy") else ("sell" if post_only else "nearest"))
+                if post_only:
+                    if side == "buy" and q["ask"] and px >= q["ask"]:
+                        raise TradeError(f"Post-only buy price {fmt(px)} would cross best ask {fmt(q['ask'])}.")
+                    if side == "sell" and q["bid"] and px <= q["bid"]:
+                        raise TradeError(f"Post-only sell price {fmt(px)} would cross best bid {fmt(q['bid'])}.")
+                    price_basis = "explicit maker"
         else:
             px = None
             price_basis = "market"
@@ -555,7 +614,9 @@ class Engine:
         return {"id": o["id"], "symbol": o["symbol"], "side": o["side"], "type": o["type"],
                 "price": D(o["price"]) if o["price"] else None, "qty": D(o["qty"]),
                 "filled_qty": D(o["filled_qty"]), "avg_price": D(o["avg_price"]) if o["avg_price"] else None,
-                "status": o["status"], "liquidity": o["liquidity"], "mode": o["mode"]}
+                "status": o["status"], "liquidity": o["liquidity"], "mode": o["mode"],
+                "maker_notional": D(o["maker_notional"]) if o.get("maker_notional") not in (None, "") else None,
+                "points": D(o["points"]) if o.get("points") not in (None, "") else None}
 
     async def refresh_live_order(self, order_id: str) -> dict:
         try:
@@ -706,8 +767,37 @@ class Engine:
                 "cycles": len(self.store.list_cycles(self.mode, 100000))}
 
     # ---------------- automation ----------------
+    def _persist_job(self, job: AutoJob, active: int = 1) -> None:
+        try:
+            self.store.save_auto_loop(
+                job.symbol,
+                mode=self.mode,
+                usd_per_trade=fmt(job.usd_per_trade),
+                delay_sec=job.delay_sec,
+                max_cycles=job.max_cycles,
+                cycles_done=job.cycles_done,
+                strategy=job.strategy,
+                position_qty=fmt(job.position_qty),
+                buy_price=fmt(job.buy_price) if job.buy_price is not None else None,
+                chat_id=job.chat_id,
+                active=active,
+            )
+        except Exception:  # noqa: BLE001
+            log.exception("failed to persist auto loop %s", job.symbol)
+
+    def _clear_job_state(self, job: AutoJob) -> None:
+        try:
+            if job.position_qty > 0:
+                self._persist_job(job, active=0)
+            else:
+                self.store.remove_auto_loop(job.symbol)
+        except Exception:  # noqa: BLE001
+            log.exception("failed to clear persisted auto loop %s", job.symbol)
+
     async def auto_start(self, symbol: str, usd_per_trade: Decimal, delay_sec: float = 120, max_cycles: int = 0,
-                         chat_id: int | None = None) -> AutoJob:
+                         chat_id: int | None = None, strategy: str | None = None,
+                         cycles_done: int = 0, position_qty: Decimal = D(0),
+                         buy_price: Decimal | None = None) -> AutoJob:
         symbol = symbol.upper().lstrip("$")
         asset = await self.arena_asset(symbol)
         if not asset.get("tradeable", False):
@@ -718,42 +808,236 @@ class Engine:
             raise TradeError(f"usd_per_trade {usd(usd_per_trade)} exceeds max order {usd(self.limits()['max_order'])}.")
         if delay_sec < 0:
             raise TradeError("delay must be >= 0")
+        strat = (strategy or self.auto_strategy()).strip().lower()
+        if strat not in AUTO_STRATEGIES:
+            raise TradeError("strategy must be 'maker' or 'taker'")
         if symbol in self.jobs and self.jobs[symbol].task and not self.jobs[symbol].task.done():
             raise TradeError(f"Auto loop for {symbol} is already running.")
-        self.kill_switch = False
-        job = AutoJob(symbol, usd_per_trade, float(delay_sec), int(max_cycles), chat_id)
+        self.set_kill_switch(False)
+        job = AutoJob(symbol, usd_per_trade, float(delay_sec), int(max_cycles), chat_id,
+                      strategy=strat, cycles_done=int(cycles_done),
+                      position_qty=D(position_qty), buy_price=D(buy_price) if buy_price is not None else None)
         self.jobs[symbol] = job
+        self._persist_job(job, active=1)
         job.task = asyncio.create_task(self._auto_loop(job), name=f"auto-{symbol}")
         return job
 
+    async def resume_persisted_loops(self) -> dict:
+        """Restore persisted auto-loop configs/positions after restart without duplicating orders."""
+        rows = self.store.get_auto_loops(active_only=False)
+        resumed: list[dict] = []
+        blocked: list[dict] = []
+        held_alerts: list[dict] = []
+        for row in rows:
+            sym = str(row["symbol"]).upper()
+            pos = D(row.get("position_qty") or 0)
+            buy_px = D(row["buy_price"]) if row.get("buy_price") not in (None, "") else None
+            if not row.get("active"):
+                if pos > 0:
+                    held_alerts.append({"symbol": sym, "position_qty": pos, "buy_price": buy_px})
+                continue
+            if self.kill_switch:
+                blocked.append({"symbol": sym, "position_qty": pos, "buy_price": buy_px})
+                continue
+            if row.get("mode") != self.mode:
+                if pos > 0:
+                    held_alerts.append({"symbol": sym, "position_qty": pos, "buy_price": buy_px})
+                continue
+            if sym in self.jobs and self.jobs[sym].task and not self.jobs[sym].task.done():
+                continue
+            try:
+                chat_id = int(row["chat_id"]) if row.get("chat_id") not in (None, "") else None
+                job = await self.auto_start(
+                    sym,
+                    D(row["usd_per_trade"]),
+                    float(row["delay_sec"]),
+                    int(row.get("max_cycles") or 0),
+                    chat_id=chat_id,
+                    strategy=row.get("strategy") or self.auto_strategy(),
+                    cycles_done=int(row.get("cycles_done") or 0),
+                    position_qty=pos,
+                    buy_price=buy_px,
+                )
+                resumed.append({"symbol": job.symbol, "strategy": job.strategy,
+                                "cycles_done": job.cycles_done, "position_qty": job.position_qty})
+            except Exception as exc:  # noqa: BLE001
+                log.warning("could not resume persisted auto loop %s: %s", sym, exc)
+                if pos > 0:
+                    held_alerts.append({"symbol": sym, "position_qty": pos, "buy_price": buy_px, "error": str(exc)})
+        return {"resumed": resumed, "blocked_by_kill_switch": blocked, "held_alerts": held_alerts}
+
     async def _sleep_interruptible(self, job: AutoJob, seconds: float) -> bool:
-        """Sleep, returning False if stopped/killed."""
+        """Sleep, returning False if stopped/killed/shutting down."""
         end = time.time() + seconds
         while time.time() < end:
-            if job.stop_requested or self.kill_switch:
+            if job.stop_requested or job.shutdown_requested or self.kill_switch:
                 return False
             await asyncio.sleep(min(0.25, max(0.0, end - time.time())))
-        return not (job.stop_requested or self.kill_switch)
+        return not (job.stop_requested or job.shutdown_requested or self.kill_switch)
 
     async def _wait_fill(self, job: AutoJob | None, order_id: str, timeout: float) -> dict:
         end = time.time() + timeout
         cur = await self.get_order(order_id)
         while cur and cur["status"] not in FINAL and time.time() < end:
-            if self.kill_switch or (job and job.stop_requested):
+            if self.kill_switch or (job and (job.stop_requested or job.shutdown_requested)):
                 break
             await asyncio.sleep(self.poll_interval)
             cur = await self.get_order(order_id)
         return cur
+
+    async def _wait_fill_or_drift(self, job: AutoJob | None, order_id: str, symbol: str, side: str,
+                                  quoted_px: Decimal, timeout: float, requote_on_drift: bool = True) -> tuple[dict, bool]:
+        """Wait for a resting maker order to fill, stopping early if BBO drifts away."""
+        end = time.time() + timeout
+        step = min(self.poll_interval, 1.0)
+        cur = await self.get_order(order_id)
+        drifted = False
+        while cur and cur["status"] not in FINAL and time.time() < end:
+            if self.kill_switch or (job and (job.stop_requested or job.shutdown_requested)):
+                break
+            if requote_on_drift:
+                try:
+                    q = await self.quote(symbol)
+                    target_px = rules.maker_price(side, q["bid"], q["ask"], q["mid"])
+                    if (side == "buy" and target_px > quoted_px) or (side == "sell" and target_px < quoted_px):
+                        drifted = True
+                        break
+                except Exception:  # noqa: BLE001
+                    pass
+            await asyncio.sleep(min(step, max(0.05, end - time.time())))
+            cur = await self.get_order(order_id)
+        return cur, drifted
+
+    def _order_maker_and_points(self, cur: dict, symbol: str, fallback_px: Decimal) -> tuple[Decimal, Decimal, Decimal]:
+        """Return (maker_notional, taker_notional, points) accurately for an order dict."""
+        fq = D(cur.get("filled_qty") or 0)
+        if fq <= 0:
+            return D(0), D(0), D(0)
+        px = D(cur.get("avg_price") or cur.get("price") or fallback_px)
+        notional = fq * px
+        m_share = maker_share(cur, notional)
+        t_share = max(notional - m_share, D(0))
+        if cur.get("points") is not None:
+            pts = D(cur["points"])
+        else:
+            pts = arena_points(symbol, m_share, "maker") + arena_points(symbol, t_share, "taker")
+        return m_share, t_share, pts
+
+    async def _auto_buy(self, job: AutoJob) -> tuple[dict | None, str | None]:
+        """Place and wait for a cycle buy using the job's strategy ('maker' or 'taker')."""
+        sym = job.symbol
+        if job.strategy == "maker":
+            attempts = max(1, self.maker_max_requotes + 1)
+            for attempt in range(attempts):
+                if job.stop_requested or job.shutdown_requested or self.kill_switch:
+                    return None, "stopped"
+                job.state = f"maker buying ({attempt + 1}/{attempts})"
+                buy = await self.place(sym, "buy", "limit", usd_amount=job.usd_per_trade, source="auto", post_only=True)
+                cur, drifted = await self._wait_fill_or_drift(
+                    job, buy["id"], sym, "buy", buy["price"], self.maker_requote_sec, requote_on_drift=True)
+                if job.shutdown_requested or self.kill_switch:
+                    if cur and cur["status"] not in FINAL:
+                        try:
+                            cur = await self.cancel(buy["id"])
+                        except TradeError:
+                            pass
+                    if cur and cur["filled_qty"] > 0:
+                        return cur, None
+                    return None, "shutdown" if job.shutdown_requested else "kill switch"
+                if cur["status"] != "complete":
+                    if cur["status"] not in FINAL:
+                        try:
+                            cur = await self.cancel(buy["id"])
+                        except TradeError as exc:
+                            log.warning("cancel maker buy failed: %s", exc)
+                            cur = await self.get_order(buy["id"]) or cur
+                if cur["filled_qty"] > 0:
+                    return cur, None
+                if job.stop_requested:
+                    return None, "stopped"
+                if attempt + 1 < attempts:
+                    job.state = "requoting maker buy"
+                    if not await self._sleep_interruptible(job, 0.25 if drifted else 1.0):
+                        return None, "stopped"
+            if not self.maker_fallback_taker:
+                return None, "unfilled"
+            # Optional taker fallback if explicitly enabled
+            job.state = "buying (taker fallback)"
+        else:
+            job.state = "buying"
+
+        buy = await self.place(sym, "buy", "limit", usd_amount=job.usd_per_trade, source="auto", post_only=False)
+        job.state = "waiting buy fill"
+        cur = await self._wait_fill(job, buy["id"], self.fill_timeout)
+        if job.shutdown_requested or self.kill_switch:
+            if cur and cur["status"] not in FINAL:
+                try:
+                    cur = await self.cancel(buy["id"])
+                except TradeError:
+                    pass
+            if cur and cur["filled_qty"] > 0:
+                return cur, None
+            return None, "shutdown" if job.shutdown_requested else "kill switch"
+        if cur["status"] != "complete":
+            if cur["status"] not in FINAL:
+                try:
+                    cur = await self.cancel(buy["id"])
+                except TradeError as exc:
+                    log.warning("cancel after timeout failed: %s", exc)
+                    cur = await self.get_order(buy["id"])
+            if cur["filled_qty"] <= 0:
+                return None, "stopped" if job.stop_requested else "unfilled"
+        return cur, None
 
     async def _auto_loop(self, job: AutoJob) -> None:
         sym = job.symbol
         tag = "[DRY] " if self.is_dry else "[LIVE] "
         reason = "stopped"
         try:
-            while not job.stop_requested and not self.kill_switch:
+            while not job.stop_requested and not job.shutdown_requested and not self.kill_switch:
                 if job.max_cycles and job.cycles_done >= job.max_cycles:
                     reason = f"completed {job.cycles_done} cycles"
                     break
+
+                # Recovery path: if resumed with a held position from before restart, close it first without buying again.
+                if job.position_qty > 0:
+                    filled = job.position_qty
+                    buy_px = job.buy_price or await self.live_price(sym)
+                    buy_id = None
+                    buy_liq = "maker" if job.strategy == "maker" else "taker"
+                    buy_pts = D(0)
+                    job.state = "closing resumed position"
+                    scur, sell_err = await self._auto_sell(job, filled, buy_px)
+                    if scur is None:
+                        if job.shutdown_requested:
+                            reason = "shutdown"
+                            break
+                        self.store.insert_cycle(mode=self.mode, symbol=sym, buy_order_id=buy_id, qty=fmt(filled),
+                                                buy_price=fmt(buy_px), status="sell_failed")
+                        reason = f"sell failed: {sell_err}"
+                        await self.say(f"{tag}⚠️ {sym} auto stopped: resumed position sell failed ({sell_err}). "
+                                       f"You still hold about {fmt(job.position_qty or filled)} {sym}. Check /positions.")
+                        break
+                    sell_px = scur["avg_price"] or scur["price"] or await self.live_price(sym)
+                    sold = scur["filled_qty"]
+                    pnl = (sell_px - buy_px) * min(sold, filled)
+                    pts = buy_pts + D(scur.get("points") or 0)
+                    job.cycles_done += 1
+                    job.buy_price = None
+                    self._persist_job(job, active=1)
+                    self.store.insert_cycle(mode=self.mode, symbol=sym, buy_order_id=buy_id, sell_order_id=scur["id"],
+                                            qty=fmt(filled), buy_price=fmt(buy_px), sell_price=fmt(sell_px), pnl=fmt(pnl),
+                                            points=fmt(pts), status="done")
+                    await self.say(
+                        f"{tag}🔁 {sym} resumed position closed (cycle #{job.cycles_done})\n"
+                        f"Sell {fmt(sold)} @ {fmt(sell_px)} ({scur['liquidity']})\n"
+                        f"PnL {usd(pnl)} · est. Arena pts {pts:,.1f}")
+                    if job.position_qty > 0:
+                        reason = f"sell only partly filled, {fmt(job.position_qty)} {sym} still held"
+                        await self.say(f"{tag}⚠️ {sym} auto stopped: {reason}. Check /positions.")
+                        break
+                    continue
+
                 # 1. checks
                 job.state = "checking"
                 asset = await self.arena_asset(sym)
@@ -767,54 +1051,59 @@ class Engine:
                     reason = str(exc)
                     await self.say(f"{tag}🤖 {sym} auto stopped: {exc}")
                     break
-                # 2. limit buy at live price
-                job.state = "buying"
+
+                # 2. buy (maker-first passive bid or taker crossing limit)
                 try:
-                    buy = await self.place(sym, "buy", "limit", usd_amount=job.usd_per_trade, source="auto")
+                    cur, buy_status = await self._auto_buy(job)
                 except TradeError as exc:
                     reason = str(exc)
                     await self.say(f"{tag}🤖 {sym} auto stopped: buy failed: {exc}")
                     break
-                # 3. wait for fill
-                job.state = "waiting buy fill"
-                cur = await self._wait_fill(job, buy["id"], self.fill_timeout)
-                if self.kill_switch:
-                    if cur["status"] not in FINAL:
-                        try:
-                            await self.cancel(buy["id"])
-                        except TradeError:
-                            pass
-                    break
-                if cur["status"] != "complete":
-                    if cur["status"] not in FINAL:
-                        try:
-                            cur = await self.cancel(buy["id"])
-                        except TradeError as exc:
-                            log.warning("cancel after timeout failed: %s", exc)
-                            cur = await self.get_order(buy["id"])
-                    if cur["filled_qty"] <= 0:
-                        if job.stop_requested:
+
+                if cur is None:
+                    if buy_status == "unfilled":
+                        if job.stop_requested or job.shutdown_requested or self.kill_switch:
                             break
                         job.state = "requoting"
-                        await self.say(f"{tag}🤖 {sym}: buy {buy['id']} not filled in {int(self.fill_timeout)}s, canceled. Re-quoting.")
+                        await self.say(f"{tag}🤖 {sym}: {job.strategy} buy did not fill, canceled cleanly. Re-quoting.")
                         if not await self._sleep_interruptible(job, 2):
                             break
                         continue
+                    if buy_status == "shutdown":
+                        reason = "shutdown"
+                    break
+
                 filled = cur["filled_qty"]
                 buy_px = cur["avg_price"] or cur["price"]
-                buy_liq = cur["liquidity"] or "taker"
+                buy_m, buy_t, buy_pts = self._order_maker_and_points(cur, sym, buy_px)
+                buy_liq = cur.get("liquidity") or ("maker" if buy_t == 0 and buy_m > 0 else "taker")
                 job.position_qty = filled
-                await self.say(f"{tag}✅ {sym}: bought {fmt(filled)} @ {fmt(buy_px)}. "
-                               f"Selling in {int(job.delay_sec)}s at the live bid.")
-                # 4. wait delay
+                job.buy_price = buy_px
+                self._persist_job(job, active=1)
+
+                if job.shutdown_requested:
+                    reason = "shutdown"
+                    break
+
+                sell_desc = "maker ask" if job.strategy == "maker" else "live bid"
+                await self.say(f"{tag}✅ {sym}: bought {fmt(filled)} @ {fmt(buy_px)} ({buy_liq}). "
+                               f"Selling in {int(job.delay_sec)}s at the {sell_desc}.")
+
+                # 3. wait delay
                 job.state = f"holding ({int(job.delay_sec)}s)"
                 interrupted = not await self._sleep_interruptible(job, job.delay_sec)
-                # 5. sell the filled qty at the live best bid (limit), falling back to a market sell
-                #    (also on stop/kill, to close the loop's own position)
+                if job.shutdown_requested:
+                    reason = "shutdown"
+                    break
+
+                # 4. sell the filled qty (maker-first passive ask with BBO requote, then live bid -> market fallback)
                 job.state = "selling"
                 scur, sell_err = await self._auto_sell(job, filled, buy_px)
                 if scur is None:
-                    self.store.insert_cycle(mode=self.mode, symbol=sym, buy_order_id=buy["id"], qty=fmt(filled),
+                    if job.shutdown_requested:
+                        reason = "shutdown"
+                        break
+                    self.store.insert_cycle(mode=self.mode, symbol=sym, buy_order_id=cur["id"], qty=fmt(filled),
                                             buy_price=fmt(buy_px), status="sell_failed")
                     reason = f"sell failed: {sell_err}"
                     await self.say(f"{tag}⚠️ {sym} auto stopped: sell failed ({sell_err}). You still hold about "
@@ -822,16 +1111,21 @@ class Engine:
                     break
                 sell_px = scur["avg_price"] or scur["price"] or await self.live_price(sym)
                 sold = scur["filled_qty"]
+                sell_liq = scur.get("liquidity") or "taker"
+                sell_pts = D(scur.get("points") or 0)
                 pnl = (sell_px - buy_px) * min(sold, filled)
-                pts = arena_points(sym, filled * buy_px, buy_liq) + arena_points(sym, sold * sell_px, scur["liquidity"] or "taker")
+                pts = buy_pts + sell_pts
                 job.cycles_done += 1
-                self.store.insert_cycle(mode=self.mode, symbol=sym, buy_order_id=buy["id"], sell_order_id=scur["id"],
+                if job.position_qty == 0:
+                    job.buy_price = None
+                self._persist_job(job, active=1)
+                self.store.insert_cycle(mode=self.mode, symbol=sym, buy_order_id=cur["id"], sell_order_id=scur["id"],
                                         qty=fmt(filled), buy_price=fmt(buy_px), sell_price=fmt(sell_px), pnl=fmt(pnl),
                                         points=fmt(pts), status="done")
                 await self.say(
-                    f"{tag}🔁 {sym} cycle #{job.cycles_done} done\n"
+                    f"{tag}🔁 {sym} cycle #{job.cycles_done} done ({job.strategy})\n"
                     f"Buy {fmt(filled)} @ {fmt(buy_px)} ({buy_liq})\n"
-                    f"Sell {fmt(sold)} @ {fmt(sell_px)} ({scur['type']}{' @ live bid' if scur['type'] == 'limit' else ''})\n"
+                    f"Sell {fmt(sold)} @ {fmt(sell_px)} ({sell_liq} · {scur['type']})\n"
                     f"PnL {usd(pnl)} · est. Arena pts {pts:,.1f}"
                     + ("\n(closed out after stop)" if interrupted else ""))
                 if job.position_qty > 0:
@@ -841,7 +1135,7 @@ class Engine:
                 if interrupted:
                     break
         except asyncio.CancelledError:
-            reason = "cancelled"
+            reason = "shutdown" if job.shutdown_requested else "cancelled"
             raise
         except Exception as exc:  # noqa: BLE001
             job.last_error = str(exc)
@@ -850,22 +1144,35 @@ class Engine:
             await self.say(f"{tag}⚠️ {sym} auto stopped on error: {exc}")
         finally:
             job.state = "stopped"
-            if self.kill_switch:
-                reason = "kill switch"
-            elif job.stop_requested and reason == "stopped":
-                reason = "stopped by user"
+            if job.shutdown_requested:
+                reason = "shutdown"
+                # Keep active=1 in SQLite so the next startup cleanly resumes this loop / held position.
+                self._persist_job(job, active=1)
+            else:
+                if self.kill_switch:
+                    reason = "kill switch"
+                elif job.stop_requested and reason == "stopped":
+                    reason = "stopped by user"
+                self._clear_job_state(job)
             job.stop_reason = reason
             if self.jobs.get(sym) is job:
                 self.jobs.pop(sym, None)
 
     async def _auto_sell(self, job: AutoJob, qty: Decimal, buy_px: Decimal) -> tuple[dict | None, str | None]:
-        """Close the loop's position with a limit sell at the live best bid (re-quoting if unfilled),
-        then a market sell as last resort. Returns (summary with total filled_qty/avg_price, None) or (None, error)."""
+        """Close the loop's position.
+
+        In maker-first mode (when not stopping/killing), rests passive limit sells at maker ask
+        with BBO-aware requoting, then falls back to live bid limit -> market sell so no position
+        is ever stranded. Accurately tracks maker vs taker notional and Arena points.
+        """
         sym = job.symbol
         err: str | None = None
         remaining = qty
         filled_total = D(0)
         proceeds = D(0)
+        maker_notional = D(0)
+        taker_notional = D(0)
+        sell_points = D(0)
         kinds: set[str] = set()
         last_id = None
 
@@ -882,27 +1189,42 @@ class Engine:
             return remaining
 
         def take(cur: dict | None, kind: str) -> None:
-            nonlocal filled_total, proceeds, remaining, last_id
+            nonlocal filled_total, proceeds, remaining, last_id, maker_notional, taker_notional, sell_points
             if cur and cur["filled_qty"] > 0:
-                filled_total += cur["filled_qty"]
-                proceeds += cur["filled_qty"] * (cur["avg_price"] or cur["price"] or buy_px)
-                remaining = max(remaining - cur["filled_qty"], D(0))
+                fq = D(cur["filled_qty"])
+                px = D(cur["avg_price"] or cur["price"] or buy_px)
+                filled_total += fq
+                proceeds += fq * px
+                m_n, t_n, pts = self._order_maker_and_points(cur, sym, buy_px)
+                maker_notional += m_n
+                taker_notional += t_n
+                sell_points += pts
+                remaining = max(remaining - fq, D(0))
                 kinds.add(kind)
                 last_id = cur["id"]
 
-        plan = ["limit", "limit", "limit", "market", "market"]
-        for kind in plan:
-            if dust(remaining):
+        plan: list[tuple[str, bool]] = []
+        if job.strategy == "maker" and not job.stop_requested and not self.kill_switch:
+            for _ in range(max(1, self.maker_max_requotes)):
+                plan.append(("limit", True))
+        plan.extend([("limit", False), ("limit", False), ("limit", False), ("market", False), ("market", False)])
+
+        for kind, is_maker in plan:
+            if dust(remaining) or job.shutdown_requested:
                 break
             q = await sell_qty()
             try:
-                sell = await self.place(sym, "sell", kind, qty=q, source="auto", closing=True)
+                sell = await self.place(sym, "sell", kind, qty=q, source="auto", closing=True, post_only=is_maker)
             except TradeError as exc:
                 err = str(exc)
-                log.warning("auto sell %s %s failed: %s", kind, sym, err)
-                await asyncio.sleep(2)
+                log.warning("auto sell %s(maker=%s) %s failed: %s", kind, is_maker, sym, err)
+                await asyncio.sleep(1 if is_maker else 2)
                 continue
-            cur = await self._wait_fill(None, sell["id"], self.fill_timeout if kind == "limit" else max(self.fill_timeout, 30))
+            if is_maker:
+                cur, _ = await self._wait_fill_or_drift(
+                    job, sell["id"], sym, "sell", sell["price"], self.maker_requote_sec, requote_on_drift=True)
+            else:
+                cur = await self._wait_fill(None, sell["id"], self.fill_timeout if kind == "limit" else max(self.fill_timeout, 30))
             if cur and cur["status"] not in FINAL:
                 try:
                     cur = await self.cancel(sell["id"])
@@ -911,14 +1233,23 @@ class Engine:
                     cur = await self.get_order(sell["id"]) or cur
             if cur and cur["status"] in ("failed", "canceled") and cur["filled_qty"] <= 0:
                 err = err or f"{kind} sell {cur['status']}"
-            take(cur, kind)
+            take(cur, "maker limit" if is_maker else kind)
         if filled_total <= 0:
             job.position_qty = qty
             return None, err or "sell order did not fill"
         job.position_qty = D(0) if dust(remaining) else remaining
+        liq = "maker" if taker_notional == 0 and maker_notional > 0 else ("taker" if maker_notional == 0 else "mixed")
+        if kinds == {"maker limit"}:
+            order_desc = "maker limit"
+        elif kinds == {"limit"}:
+            order_desc = "limit"
+        elif kinds == {"market"}:
+            order_desc = "market"
+        else:
+            order_desc = "+".join(sorted(kinds))
         return {"id": last_id, "filled_qty": filled_total, "avg_price": proceeds / filled_total,
-                "price": None, "liquidity": "taker",
-                "type": "limit" if kinds == {"limit"} else ("market" if kinds == {"market"} else "limit+market")}, None
+                "price": None, "liquidity": liq, "maker_notional": maker_notional,
+                "points": sell_points, "type": order_desc}, None
 
     async def auto_stop(self, symbol: str | None = None) -> list[str]:
         targets = list(self.jobs) if not symbol or symbol.lower() == "all" else [symbol.upper().lstrip("$")]
@@ -935,8 +1266,32 @@ class Engine:
             await asyncio.gather(*tasks, return_exceptions=True)
         return stopped
 
+    async def shutdown(self, timeout: float = 10.0) -> dict:
+        """Graceful process shutdown: stop active loops preserving state, cancel open resting orders."""
+        jobs = list(self.jobs.values())
+        for j in jobs:
+            j.shutdown_requested = True
+            self._persist_job(j, active=1)
+        tasks = [j.task for j in jobs if j.task]
+        if tasks:
+            try:
+                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=timeout)
+            except asyncio.TimeoutError:
+                for t in tasks:
+                    t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+        for j in jobs:
+            self._persist_job(j, active=1)
+        try:
+            canceled = await self.cancel_all()
+        except TradeError as exc:
+            log.warning("shutdown cancel_all failed: %s", exc)
+            canceled = f"error: {exc}"
+        return {"loops": [j.symbol for j in jobs], "canceled": canceled,
+                "held": {j.symbol: fmt(j.position_qty) for j in jobs if j.position_qty > 0}}
+
     async def emergency_stop(self) -> dict:
-        self.kill_switch = True
+        self.set_kill_switch(True)
         jobs = list(self.jobs.values())
         for j in jobs:
             j.stop_requested = True
@@ -960,5 +1315,5 @@ class Engine:
 
     def auto_status(self) -> list[dict]:
         return [{"symbol": j.symbol, "usd": j.usd_per_trade, "delay": j.delay_sec, "max_cycles": j.max_cycles,
-                 "done": j.cycles_done, "state": j.state, "held": j.position_qty} for j in self.jobs.values()]
-
+                 "done": j.cycles_done, "state": j.state, "held": j.position_qty, "strategy": j.strategy}
+                for j in self.jobs.values()]

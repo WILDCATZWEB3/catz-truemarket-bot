@@ -1,27 +1,38 @@
-# True Markets Orderbook Arena Telegram bot
+# CATZ True Markets Orderbook Arena Telegram Bot
 
 Limit-order trading bot for the 20 True Markets Orderbook Arena tokenized-stock books.
-Dry-run (paper) mode is ON by default and uses live True Markets prices.
+Dry-run (paper) mode is ON by default and uses live True Markets CeFi EBBO websocket quotes.
+
+## Key Features
+- **Maker-First Auto-Quoting (default):** Places passive resting limit bids (at/below best bid, never crossing ask) and resting limit sells (at/above best ask, never crossing bid) with BBO-drift cancel-and-requote to earn 3× Arena maker points. Toggleable per user between **Maker-First** and **Taker / Fast** in the Auto Trade UI or via `/auto mode maker|taker`.
+- **Restart Persistence & Graceful Shutdown:** Persists active auto-loop configs, held loop positions, and kill-switch state in SQLite (`/data/truemarket.db`). Handles `SIGTERM`/`SIGINT` cleanly by stopping loops (preserving state), canceling open resting orders across all engines, flushing to disk, and resuming safely on restart without duplicating orders.
+- **Hardened Multi-User BYO-Key Mode:** Per-user API keys are encrypted with a dedicated `KEY_ENCRYPTION_SECRET` (with automatic one-way migration from legacy bot-token encryption), protected by per-user submission rate limiting, and require explicit live-mode confirmation (showing active safety caps) before trading real funds.
 
 ## Commands
-- /start, /help
-- /markets [10x|all]
-- /buy <symbol> <usd> [price] (limit; default price = live price)
-- /sell <symbol> <qty|all> [price] (limit)
-- /msell <symbol> <qty|all> (market)
-- /orders, /cancel <id|all>, /balance, /positions, /stats
-- /auto start <symbol> <usd_per_trade> [delay_sec=120] [max_cycles=0]
-- /auto stop [symbol|all], /auto status
-- /stop emergency kill switch
-- /mode [dry|live] (live needs an API key + confirmation button)
-- /limits, /setlimit <max_order|max_vol|max_loss> <usd>
+- `/start`, `/help`
+- `/markets [10x|all]`
+- `/buy <symbol> <usd> [price]` (limit; default price = live best ask)
+- `/sell <symbol> <qty|all> [price]` (limit)
+- `/msell <symbol> <qty|all>` (market)
+- `/orders`, `/cancel <id|all>`, `/balance`, `/positions`, `/volume`, `/stats`
+- `/auto` (button picker with Maker-First / Taker toggle)
+- `/auto mode <maker|taker>`
+- `/auto [start] <symbol> <usd_per_trade> [delay_sec=120] [max_cycles=0] [maker|taker]`
+- `/auto stop [symbol|all]`, `/auto status`
+- `/stop` emergency kill switch (persisted across restarts)
+- `/connect`, `/disconnect` (BYO API key management)
+- `/mode [dry|live]` (live requires an API key + explicit confirmation)
+- `/limits`, `/setlimit <max_order|max_vol|max_loss> <usd>`
 
 ## Run locally
-    python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-    .venv/bin/python verify.py
-    TRUEMARKET_BOT_TOKEN=... DRY_RUN=true ./run.sh
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python verify.py
+TRUEMARKET_BOT_TOKEN=... KEY_ENCRYPTION_SECRET=... DRY_RUN=true ./run.sh
+```
 
 ## Notes
-- True Markets blocks tokenized stocks in the US and UK; deploy in an allowed region (render.yaml uses Frankfurt).
-- SNDKC's CeFi listing was tradeable=false when checked on Dec 19, 2026; the bot refuses buys on untradeable books.
-- Live trading has not been exercised against the real API (no API key yet).
+- True Markets blocks tokenized stocks in the US and UK; deploy in an allowed region (`render.yaml` uses Frankfurt).
+- Set `OWNER_TELEGRAM_USER_ID` and `KEY_ENCRYPTION_SECRET` (`generateValue: true` in `render.yaml`) when deploying to Render.
+- SNDKC's CeFi listing was `tradeable=false` when checked on Dec 19, 2026; the bot refuses buys on untradeable books.
+- Live trading should be verified with small order sizes first after configuring a real True Markets API key.

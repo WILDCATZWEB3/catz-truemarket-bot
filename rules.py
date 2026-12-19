@@ -130,3 +130,52 @@ def size_from_usd(usd: Decimal, price: Decimal) -> Decimal:
     """Largest lot-valid base quantity whose value is <= usd."""
     return round_qty(D(usd) / D(price), D(price), "floor")
 
+
+def maker_price(side: str, bid: Decimal | None, ask: Decimal | None, ref: Decimal) -> Decimal:
+    """Compute a passive post-only-style limit price that rests on the book without crossing.
+
+    - Buy: rests at or below best bid, strictly below best ask when ask is known.
+    - Sell: rests at or above best ask, strictly above best bid when bid is known.
+    Always returns a positive tick-valid price.
+    """
+    side = side.lower()
+    if side not in ("buy", "sell"):
+        raise RuleError(f"side must be buy or sell, got {side!r}")
+    ref = D(ref)
+    bid_d = D(bid) if bid is not None and D(bid) > 0 else None
+    ask_d = D(ask) if ask is not None and D(ask) > 0 else None
+
+    if side == "buy":
+        if bid_d is not None:
+            px = round_price(bid_d, "buy")
+        elif ask_d is not None:
+            tick = bucket_for(ask_d).tick
+            px = round_price(max(ask_d - tick, tick), "buy")
+        else:
+            tick = bucket_for(ref).tick
+            px = round_price(max(ref - tick, tick), "buy")
+        if ask_d is not None and px >= ask_d:
+            tick = bucket_for(ask_d).tick
+            candidate = round_price(ask_d - tick, "buy")
+            if candidate >= ask_d:
+                candidate = ask_d - tick
+            if candidate > 0:
+                px = round_price(candidate, "buy")
+        return px
+
+    # side == "sell"
+    if ask_d is not None:
+        px = round_price(ask_d, "sell")
+    elif bid_d is not None:
+        tick = bucket_for(bid_d).tick
+        px = round_price(bid_d + tick, "sell")
+    else:
+        tick = bucket_for(ref).tick
+        px = round_price(ref + tick, "sell")
+    if bid_d is not None and px <= bid_d:
+        tick = bucket_for(bid_d).tick
+        candidate = round_price(bid_d + tick, "sell")
+        if candidate <= bid_d:
+            candidate = bid_d + tick
+        px = round_price(candidate, "sell")
+    return px

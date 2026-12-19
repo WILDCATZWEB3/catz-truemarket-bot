@@ -1,6 +1,6 @@
 services:
   - type: worker
-    name: truemarket-bot
+    name: catz-truemarket-bot
     runtime: docker
     region: frankfurt
     plan: starter
@@ -14,10 +14,22 @@ services:
         sync: false
       - key: TRUEMARKET_API_KEY_JSON
         sync: false
+      - key: KEY_ENCRYPTION_SECRET
+        generateValue: true
+      - key: OWNER_TELEGRAM_USER_ID
+        sync: false
       - key: ALLOWED_TELEGRAM_USER_IDS
         sync: false
+      - key: PUBLIC_MODE
+        value: "true"
       - key: DRY_RUN
         value: "true"
+      - key: AUTO_STRATEGY
+        value: "maker"
+      - key: MAKER_REQUOTE_SEC
+        value: "10"
+      - key: MAKER_MAX_REQUOTES
+        value: "3"
       - key: DB_PATH
         value: /data/truemarket.db
       - key: PAPER_START_USDC

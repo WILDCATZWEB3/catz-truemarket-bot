@@ -25,7 +25,7 @@ import tmauth
 from rules import D
 from store import Store
 from tmclient import ARENA_SYMBOLS, LOW_LIQ_SYMBOLS, TrueMarketsClient
-from engine import Engine, TradeError
+from engine import AutoJob, Engine, TradeError
 
 RESULTS: list[tuple[str, bool, str]] = []
 
@@ -251,7 +251,7 @@ async def test_dry_run(client: TrueMarketsClient) -> None:
     engine.set_limit("max_vol", D("5000"))
 
     notes.clear()
-    job = await engine.auto_start(sym, D("10"), delay_sec=2, max_cycles=2)
+    job = await engine.auto_start(sym, D("10"), delay_sec=2, max_cycles=2, strategy="taker")
     await asyncio.wait_for(job.task, timeout=90)
     cycles = [c for c in store.list_cycles("dry", 10) if c["symbol"] == sym and c["status"] == "done"]
     check("auto loop ran exactly 2 cycles (limit buy -> 2s -> market sell)", job.cycles_done == 2 and len(cycles) >= 2,
@@ -286,7 +286,7 @@ async def test_dry_run(client: TrueMarketsClient) -> None:
     engine.place = passive_first_buy  # type: ignore[assignment]
     engine.fill_timeout = 2
     notes.clear()
-    job = await engine.auto_start(sym, D("10"), delay_sec=1, max_cycles=1)
+    job = await engine.auto_start(sym, D("10"), delay_sec=1, max_cycles=1, strategy="taker")
     await asyncio.wait_for(job.task, timeout=60)
     engine.place = orig_place  # type: ignore[assignment]
     requoted = any("Re-quoting" in n for n in notes)
@@ -308,7 +308,7 @@ async def test_dry_run(client: TrueMarketsClient) -> None:
     _, holdings, _ = engine.paper_state()
     check("/stop closes the loop's held position", holdings.get(sym, D(0)) == 0, f"held={holdings.get(sym, D(0))}")
     try:
-        job2 = await engine.auto_start(sym, D("10"), delay_sec=1, max_cycles=1)
+        job2 = await engine.auto_start(sym, D("10"), delay_sec=1, max_cycles=1, strategy="taker")
         await asyncio.wait_for(job2.task, timeout=60)
         check("auto start re-arms after kill switch", not engine.kill_switch and job2.cycles_done == 1)
     except TradeError as exc:
@@ -412,7 +412,7 @@ async def test_bot() -> None:
     _, holdings, _ = engine.paper_state()
     check("Stop Auto leaves no held loop position", holdings.get("TSLAC", D(0)) == 0, f"held={holdings.get('TSLAC', D(0))}")
     u = U()
-    await bot.cmd_auto(u, Ctx(["NVDAC", "5", "1", "1"]))
+    await bot.cmd_auto(u, Ctx(["NVDAC", "5", "1", "1", "taker"]))
     job = engine.jobs.get("NVDAC")
     if job:
         await asyncio.wait_for(job.task, timeout=60)
@@ -656,6 +656,380 @@ async def test_trade_report_sync() -> None:
         s_.close()
 
 
+
+async def test_maker_first_quoting():
+    print("\n== 7. Maker-first auto-quoting, BBO tick logic & accurate maker/taker accounting ==")
+    import bot
+
+    # 7a. rules.maker_price across spreads, locked books, single-sided, and buckets
+    p_buy = rules.maker_price("buy", D("140.500"), D("140.600"), D("140.550"))
+    p_sell = rules.maker_price("sell", D("140.500"), D("140.600"), D("140.550"))
+    check("maker_price buy rests at best bid strictly below ask", p_buy == D("140.500") and p_buy < D("140.600"), str(p_buy))
+    check("maker_price sell rests at best ask strictly above bid", p_sell == D("140.600") and p_sell > D("140.500"), str(p_sell))
+
+    # Locked book (bid == ask) must step 1 tick away so it never crosses
+    p_buy_lock = rules.maker_price("buy", D("100.000"), D("100.000"), D("100.000"))
+    p_sell_lock = rules.maker_price("sell", D("100.000"), D("100.000"), D("100.000"))
+    check("maker_price on locked book steps 1 tick passive (buy < ask, sell > bid)",
+          p_buy_lock == D("99.999") and p_sell_lock == D("100.001"), f"buy={p_buy_lock} sell={p_sell_lock}")
+
+    # Single-sided and candle fallback
+    p_buy_askonly = rules.maker_price("buy", None, D("50.000"), D("50.000"))
+    p_sell_bidonly = rules.maker_price("sell", D("50.000"), None, D("50.000"))
+    check("maker_price single-sided book stays passive & tick-valid",
+          p_buy_askonly == D("49.999") and p_sell_bidonly == D("50.001"), f"{p_buy_askonly}/{p_sell_bidonly}")
+
+    # Deterministic fake book client to exercise passive placement, BBO drift requote, passive fill (3x pts), and sell fallback
+    class FakeBookClient:
+        base_url = "https://api.truemarkets.co"
+        has_key = False
+        _shared = None
+        def __init__(self, bid: Decimal, ask: Decimal):
+            self.bid = bid
+            self.ask = ask
+        async def arena_assets(self):
+            return {"NVDAC": {"id": "asset-nvda", "symbol": "NVDAC", "tradeable": True, "order_types": ["limit", "market"]}}
+        async def book(self, symbol: str):
+            return {"bid": self.bid, "ask": self.ask, "last_trade": (self.bid + self.ask) / 2}
+        async def price(self, symbol: str):
+            return {"last": (self.bid + self.ask) / 2, "change_24h_pct": D(0)}
+        async def close(self):
+            return None
+
+    tmp = tempfile.mkdtemp(prefix="tmmaker-")
+    st = Store(os.path.join(tmp, "m.db"))
+    fc = FakeBookClient(D("140.000"), D("140.200"))
+    eng = Engine(fc, st, dry_run_default=True, fill_timeout=3, poll_interval=0.1,
+                 maker_requote_sec=0.6, maker_max_requotes=2, maker_fallback_taker=False)
+    check("maker-first is the default auto strategy", eng.auto_strategy() == "maker")
+
+    # Post-only explicit crossing order rejected
+    try:
+        await eng.place("NVDAC", "buy", "limit", usd_amount=D("10"), price=D("140.200"), post_only=True)
+        check("post_only rejects crossing explicit buy price", False)
+    except TradeError as exc:
+        check("post_only rejects crossing explicit buy price", "cross best ask" in str(exc), str(exc))
+
+    # Full maker cycle with BBO drift requote on buy, then passive maker fill on buy & sell
+    notes: list[str] = []
+    async def capture(msg: str):
+        notes.append(msg)
+    eng.notify = capture
+
+    async def drive_book():
+        # Wait for first passive bid at 140.000, then drift bid up -> triggers cancel & requote at 140.050
+        await asyncio.sleep(0.25)
+        fc.bid = D("140.050")
+        fc.ask = D("140.250")
+        # Wait for requoted bid at 140.050, then drop ask to 140.050 -> passive maker buy fill!
+        await asyncio.sleep(0.35)
+        fc.bid = D("140.000")
+        fc.ask = D("140.050")
+        # Wait for hold + passive sell at 140.050 (or higher), then raise bid to fill passive maker sell!
+        await asyncio.sleep(0.55)
+        fc.bid = D("140.300")
+        fc.ask = D("140.400")
+
+    driver = asyncio.create_task(drive_book())
+    job = await eng.auto_start("NVDAC", D("10"), delay_sec=0.2, max_cycles=1, strategy="maker")
+    await asyncio.wait_for(job.task, timeout=15)
+    await driver
+
+    orders = st.list_orders(mode="dry", symbol="NVDAC")
+    canceled_buys = [o for o in orders if o["side"] == "buy" and o["status"] == "canceled"]
+    filled_buys = [o for o in orders if o["side"] == "buy" and o["status"] == "complete"]
+    filled_sells = [o for o in orders if o["side"] == "sell" and o["status"] == "complete"]
+    check("maker buy cancels & requotes on BBO drift without orphan orders",
+          len(canceled_buys) >= 1 and len(filled_buys) == 1 and len(await eng.open_orders()) == 0,
+          f"canceled={len(canceled_buys)} filled={len(filled_buys)}")
+    check("maker buy fills as maker with 3x Arena points",
+          filled_buys[0]["liquidity"] == "maker" and D(filled_buys[0]["points"]) == D(filled_buys[0]["filled_qty"]) * D(filled_buys[0]["avg_price"]) * 3,
+          f"liq={filled_buys[0]['liquidity']} pts={filled_buys[0]['points']}")
+    check("maker sell fills as maker (not hardcoded taker)",
+          len(filled_sells) == 1 and filled_sells[0]["liquidity"] == "maker",
+          f"liq={filled_sells[0]['liquidity'] if filled_sells else None}")
+    cycle_note = next((n for n in notes if "cycle #1 done" in n), "")
+    check("cycle summary accurately labels both buy and sell as maker",
+          "(maker)" in cycle_note and "Sell " in cycle_note and "(maker ·" in cycle_note, cycle_note)
+    cycles = st.list_cycles("dry", 5)
+    exp_pts = D(filled_buys[0]["points"]) + D(filled_sells[0]["points"])
+    check("persisted cycle points match exact buy+sell maker points",
+          len(cycles) >= 1 and abs(D(cycles[0]["points"]) - exp_pts) < D("0.001"),
+          f"{cycles[0]['points'] if cycles else None} vs {exp_pts}")
+
+    # Maker sell fallback: when passive ask never fills, falls back to crossing live bid so no position is stranded
+    st2 = Store(os.path.join(tmp, "m2.db"))
+    fc2 = FakeBookClient(D("140.000"), D("140.200"))
+    eng2 = Engine(fc2, st2, dry_run_default=True, fill_timeout=1, poll_interval=0.1,
+                  maker_requote_sec=0.2, maker_max_requotes=1)
+    await eng2.place("NVDAC", "buy", "limit", usd_amount=D("10"), source="manual")
+    _, h0, _ = eng2.paper_state()
+    job2 = AutoJob("NVDAC", D("10"), 0.1, 1, strategy="maker")
+    scur, serr = await eng2._auto_sell(job2, h0["NVDAC"], D("140.200"))
+    _, h1, _ = eng2.paper_state()
+    check("maker sell falls back cleanly to live bid when passive ask does not fill",
+          scur is not None and serr is None and h1.get("NVDAC", D(0)) == 0 and scur["liquidity"] == "taker",
+          f"liq={scur['liquidity'] if scur else None} held={h1.get('NVDAC', D(0))}")
+
+    # UI toggle callbacks (amode:toggle, amode:confirm, /auto mode)
+    app_m = bot.build_app("123456:MAKER-UI-TEST", eng, st)
+    class MRes:
+        sent = []
+    class MQ:
+        def __init__(self, data): self.data = data
+        async def answer(self, *a, **k): return None
+        async def edit_message_text(self, text, reply_markup=None, parse_mode=None): MRes.sent.append((text, reply_markup))
+    class MU:
+        def __init__(self, data=None):
+            self.callback_query = MQ(data) if data else None
+            self.effective_message = type("M", (), {"reply_text": self._rt})()
+            self.effective_user = type("Usr", (), {"id": 111})()
+            self.effective_chat = type("Ch", (), {"id": 111, "type": "private"})()
+        async def _rt(self, text, reply_markup=None, parse_mode=None): MRes.sent.append((text, reply_markup))
+    class MCtx:
+        def __init__(self, args=None):
+            self.args = args or []
+            self.application = app_m
+            self.user_data = {}
+
+    st.set_setting("owner_id", "111")
+    await bot.on_callback(MU("amode:toggle"), MCtx())
+    check("UI amode:toggle flips maker -> taker", eng.auto_strategy() == "taker")
+    await bot.on_callback(MU("amode:confirm:NVDAC:10:60"), MCtx())
+    check("UI amode:confirm flips taker -> maker on confirm screen", eng.auto_strategy() == "maker")
+    await bot.cmd_auto(MU(), MCtx(["mode", "taker"]))
+    check("/auto mode taker updates strategy", eng.auto_strategy() == "taker")
+    await bot.cmd_auto(MU(), MCtx(["mode", "maker"]))
+    check("/auto mode maker updates strategy", eng.auto_strategy() == "maker")
+    st.close()
+    st2.close()
+
+
+async def test_persistence_and_shutdown():
+    print("\n== 8. Restart persistence & SIGTERM/SIGINT graceful shutdown ==")
+    import bot
+
+    class StaticBookClient:
+        base_url = "https://api.truemarkets.co"
+        has_key = False
+        _shared = None
+        def __init__(self):
+            self.bid = D("100.000")
+            self.ask = D("100.500")
+            self.closed = False
+        async def arena_assets(self):
+            return {"NVDAC": {"id": "asset-nvda", "symbol": "NVDAC", "tradeable": True, "order_types": ["limit", "market"]},
+                    "TSLAC": {"id": "asset-tsla", "symbol": "TSLAC", "tradeable": True, "order_types": ["limit", "market"]}}
+        async def book(self, symbol: str):
+            return {"bid": self.bid, "ask": self.ask, "last_trade": (self.bid + self.ask) / 2}
+        async def price(self, symbol: str):
+            return {"last": (self.bid + self.ask) / 2, "change_24h_pct": D(0)}
+        async def close(self):
+            self.closed = True
+
+    tmp = tempfile.mkdtemp(prefix="tmpersist-")
+    db_path = os.path.join(tmp, "persist.db")
+
+    # 8a. Kill-switch persists across Engine restart and blocks resume
+    st1 = Store(db_path)
+    eng1 = Engine(StaticBookClient(), st1.for_user(111), dry_run_default=True)
+    await eng1.emergency_stop()
+    st1.close()
+
+    st2 = Store(db_path)
+    eng2 = Engine(StaticBookClient(), st2.for_user(111), dry_run_default=True)
+    check("kill switch persists across restart", eng2.kill_switch is True)
+    st2.for_user(111).save_auto_loop("NVDAC", mode="dry", usd_per_trade="10", delay_sec=5, strategy="maker", active=1)
+    res_blocked = await eng2.resume_persisted_loops()
+    check("kill switch blocks persisted loop resume on startup",
+          len(res_blocked["resumed"]) == 0 and len(res_blocked["blocked_by_kill_switch"]) == 1, str(res_blocked))
+    eng2.set_kill_switch(False)
+    st2.for_user(111).remove_auto_loop("NVDAC")
+    st2.close()
+
+    # 8b. Graceful shutdown stops active loops (preserving active=1), cancels open resting orders for owner + public users
+    old_owner = os.environ.get("OWNER_TELEGRAM_USER_ID")
+    old_pub = os.environ.get("PUBLIC_MODE")
+    os.environ["OWNER_TELEGRAM_USER_ID"] = "111"
+    os.environ["PUBLIC_MODE"] = "true"
+    try:
+        st3 = Store(db_path)
+        fc_owner = StaticBookClient()
+        eng_owner = Engine(fc_owner, st3.for_user(111), dry_run_default=True, poll_interval=0.1, maker_requote_sec=5)
+        app3 = bot.build_app("123456:SHUTDOWN-TEST", eng_owner, st3)
+        check("post_shutdown hook registered for SIGTERM/SIGINT", app3.post_shutdown is not None)
+
+        # Place resting passive order for owner AND start a maker auto loop
+        await eng_owner.place("NVDAC", "buy", "limit", usd_amount=D("10"), price=D("99.500"), post_only=True)
+        await eng_owner.auto_start("TSLAC", D("10"), delay_sec=30, max_cycles=0, chat_id=111, strategy="maker")
+        await asyncio.sleep(0.25)
+
+        # Also place a resting order for public user B
+        eng_b = bot.get_user_engine(app3, 222)
+        eng_b.client = StaticBookClient()
+        await eng_b.place("NVDAC", "buy", "limit", usd_amount=D("10"), price=D("99.500"), post_only=True)
+
+        summary = await bot.graceful_shutdown(app3, timeout=5.0)
+        check("graceful_shutdown stops active loops and cancels owner + public open orders",
+              "TSLAC" in summary["owner"]["loops"] and summary["owner"]["canceled"] >= 1 and summary["222"]["canceled"] >= 1,
+              str(summary))
+
+        # Verify on a fresh Store/Engine after restart: no open orders remain, loop is persisted active=1, and resumes cleanly!
+        st4 = Store(db_path)
+        check("open orders are all canceled in DB after graceful_shutdown",
+              len(st4.list_orders(mode="dry", status="active")) == 0)
+        persisted = st4.for_user(111).get_auto_loops(active_only=True)
+        check("active auto loop preserved in SQLite across graceful_shutdown",
+              len(persisted) == 1 and persisted[0]["symbol"] == "TSLAC" and persisted[0]["strategy"] == "maker",
+              str(persisted))
+
+        # 8c. Startup restore with held position closes held position first without duplicating a buy!
+        fc_res = StaticBookClient()
+        eng_res = Engine(fc_res, st4.for_user(111), dry_run_default=True, poll_interval=0.1,
+                         maker_requote_sec=0.15, maker_max_requotes=1)
+        # Seed a held position in dry-run + persisted auto_loop with position_qty > 0
+        buy_ord = await eng_res.place("NVDAC", "buy", "limit", usd_amount=D("10"), source="auto")
+        st4.for_user(111).remove_auto_loop("TSLAC")
+        st4.for_user(111).save_auto_loop("NVDAC", mode="dry", usd_per_trade="10", delay_sec=1, max_cycles=1,
+                                         cycles_done=0, strategy="taker", position_qty=rules.fmt(buy_ord["filled_qty"]),
+                                         buy_price=rules.fmt(buy_ord["avg_price"]), chat_id=111, active=1)
+        buys_before = len([o for o in st4.for_user(111).list_orders(mode="dry", symbol="NVDAC") if o["side"] == "buy"])
+        app4 = bot.build_app("123456:RESTART-TEST", eng_res, st4)
+        restored = await bot.restore_persisted_state(app4)
+        resumed_job = eng_res.jobs.get("NVDAC")
+        if resumed_job and resumed_job.task:
+            await asyncio.wait_for(resumed_job.task, timeout=15)
+        buys_after = len([o for o in st4.for_user(111).list_orders(mode="dry", symbol="NVDAC") if o["side"] == "buy"])
+        _, h_after, _ = eng_res.paper_state()
+        check("startup restore closes held loop position without placing duplicate buy",
+              len(restored["111"]["resumed"]) == 1 and buys_after == buys_before and h_after.get("NVDAC", D(0)) == 0,
+              f"buys={buys_before}->{buys_after} held={h_after.get('NVDAC', D(0))}")
+        st4.close()
+    finally:
+        if old_owner is None:
+            os.environ.pop("OWNER_TELEGRAM_USER_ID", None)
+        else:
+            os.environ["OWNER_TELEGRAM_USER_ID"] = old_owner
+        if old_pub is None:
+            os.environ.pop("PUBLIC_MODE", None)
+        else:
+            os.environ["PUBLIC_MODE"] = old_pub
+
+
+async def test_key_and_live_hardening():
+    print("\n== 9. Dedicated KEY_ENCRYPTION_SECRET, legacy migration, live confirmation gate & rate limiting ==")
+    import bot
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    old_secret = os.environ.get("KEY_ENCRYPTION_SECRET")
+    old_owner = os.environ.get("OWNER_TELEGRAM_USER_ID")
+    old_pub = os.environ.get("PUBLIC_MODE")
+    os.environ["OWNER_TELEGRAM_USER_ID"] = "7006058041"
+    os.environ["PUBLIC_MODE"] = "true"
+    try:
+        tmp = tempfile.mkdtemp(prefix="tmharden-")
+        db = os.path.join(tmp, "h.db")
+        st = Store(db)
+
+        priv = ec.generate_private_key(ec.SECP256R1())
+        d_b64 = tmauth.b64u(priv.private_numbers().private_value.to_bytes(32, "big"))
+        bundle = json.dumps({"key_id": "hardened-key-1", "algorithm": "ES256",
+                             "private_key": {"kty": "EC", "crv": "P-256", "d": d_b64}})
+
+        # 9a. Legacy record encrypted with old bot token migrates automatically to KEY_ENCRYPTION_SECRET
+        old_token = "111111:OLD-BOT-TOKEN"
+        new_token = "222222:ROTATED-BOT-TOKEN"
+        ded_secret = "super-strong-dedicated-encryption-secret-xyz"
+        st.save_user_key(555001, "hardened-key-1", bundle, old_token)
+        enc_before = sqlite3.connect(db).execute("SELECT encrypted_key FROM users WHERE user_id='555001'").fetchone()[0]
+
+        loaded_migrated = st.load_user_key(555001, ded_secret, fallback_secret=old_token)
+        enc_after = sqlite3.connect(db).execute("SELECT encrypted_key FROM users WHERE user_id='555001'").fetchone()[0]
+        check("legacy token-encrypted key decrypts and re-encrypts under KEY_ENCRYPTION_SECRET",
+              loaded_migrated is not None and loaded_migrated[0] == "hardened-key-1" and enc_after != enc_before)
+        # Now decrypt WITHOUT old_token (simulating bot token rotation!)
+        loaded_after_rot = st.load_user_key(555001, ded_secret, fallback_secret=new_token)
+        check("rotated bot token still decrypts migrated key via KEY_ENCRYPTION_SECRET",
+              loaded_after_rot is not None and loaded_after_rot[0] == "hardened-key-1")
+
+        # 9b. Public BYO-key live-mode confirmation gate
+        os.environ["KEY_ENCRYPTION_SECRET"] = ded_secret
+        owner_eng = Engine(TrueMarketsClient(None), st.for_user(7006058041), dry_run_default=True)
+        app = bot.build_app(new_token, owner_eng, st)
+
+        eng_u, kid = await bot.connect_user_key_raw(app, 555002, 555002, bundle, validate_remote=False)
+        check("public BYO-key user stays in DRY-RUN after connecting key (no auto-live)",
+              kid == "hardened-key-1" and eng_u.is_dry and eng_u.store.get_setting("live_confirmed") == "0")
+
+        # Reloading engine from fresh cache still enforces DRY-RUN until live:yes
+        app.bot_data["engines"].pop(555002, None)
+        eng_u_reloaded = bot.get_user_engine(app, 555002)
+        check("reloaded public user engine stays in DRY-RUN until live_confirmed",
+              eng_u_reloaded.client.has_key and eng_u_reloaded.is_dry)
+
+        # Confirmation prompt includes risk caps and live:yes button
+        prompt_text, prompt_kb = bot.live_confirm_prompt(eng_u_reloaded)
+        prompt_cbs = [b.callback_data for row in prompt_kb.inline_keyboard for b in row]
+        check("live confirmation prompt shows safety caps and live:yes/live:no buttons",
+              "Max order:" in prompt_text and "Max daily volume:" in prompt_text and "live:yes" in prompt_cbs and "live:no" in prompt_cbs)
+
+        # Tapping live:yes enables live mode and sets live_confirmed=1
+        sent_live = []
+        class LU:
+            callback_query = type("Q", (), {
+                "data": "live:yes",
+                "answer": staticmethod(lambda *a, **k: asyncio.sleep(0)),
+                "edit_message_text": staticmethod(lambda text, **k: (sent_live.append(text), asyncio.sleep(0))[1]),
+            })()
+            effective_message = type("M", (), {"reply_text": staticmethod(lambda text, **k: (sent_live.append(text), asyncio.sleep(0))[1])})()
+            effective_user = type("Usr", (), {"id": 555002})()
+            effective_chat = type("Ch", (), {"id": 555002, "type": "private"})()
+        class LCtx:
+            application = app
+            user_data = {}
+        await bot.on_callback(LU(), LCtx())
+        check("tapping live:yes enables LIVE mode and records live_confirmed=1",
+              not eng_u_reloaded.is_dry and eng_u_reloaded.store.get_setting("live_confirmed") == "1")
+
+        # 9c. Per-user key submission rate limiting
+        now_box = [1000.0]
+        limiter = bot.KeyRateLimiter(max_attempts=3, window_sec=60.0, cooldown_sec=120.0, clock=lambda: now_box[0])
+        app.bot_data["key_rate_limiter"] = limiter
+        for i in range(3):
+            await bot.connect_user_key_raw(app, 555003, 555003, bundle, validate_remote=False)
+        blocked_exc = None
+        try:
+            await bot.connect_user_key_raw(app, 555003, 555003, bundle, validate_remote=False)
+        except bot.KeyRateLimitError as exc:
+            blocked_exc = exc
+        check("4th key submission within window is rate-limited with cooldown message",
+              blocked_exc is not None and blocked_exc.retry_after >= 1 and "Please wait" in str(blocked_exc),
+              str(blocked_exc))
+        # Different user is NOT affected
+        eng_other, _ = await bot.connect_user_key_raw(app, 555004, 555004, bundle, validate_remote=False)
+        check("rate limit is per-user (other user unaffected)", eng_other.client.has_key)
+        # After cooldown elapses, user 555003 is unblocked
+        now_box[0] += 125.0
+        eng_unblocked, _ = await bot.connect_user_key_raw(app, 555003, 555003, bundle, validate_remote=False)
+        check("user unblocked after cooldown expires", eng_unblocked.client.has_key)
+
+        await owner_eng.client.close()
+        st.close()
+    finally:
+        if old_secret is None:
+            os.environ.pop("KEY_ENCRYPTION_SECRET", None)
+        else:
+            os.environ["KEY_ENCRYPTION_SECRET"] = old_secret
+        if old_owner is None:
+            os.environ.pop("OWNER_TELEGRAM_USER_ID", None)
+        else:
+            os.environ["OWNER_TELEGRAM_USER_ID"] = old_owner
+        if old_pub is None:
+            os.environ.pop("PUBLIC_MODE", None)
+        else:
+            os.environ["PUBLIC_MODE"] = old_pub
+
+
 async def main() -> int:
     test_rules()
     client = TrueMarketsClient(None)
@@ -667,6 +1041,9 @@ async def main() -> int:
         await client.close()
     await test_bot()
     await test_trade_report_sync()
+    await test_maker_first_quoting()
+    await test_persistence_and_shutdown()
+    await test_key_and_live_hardening()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     print(f"\n==== {passed}/{len(RESULTS)} checks passed ====")
     for n, ok, d in RESULTS:
