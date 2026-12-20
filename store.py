@@ -6,6 +6,8 @@ import hashlib
 import sqlite3
 import threading
 import time
+from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -82,6 +84,139 @@ def _fernet(secret: str) -> Fernet:
         raise ValueError("encryption secret is required")
     digest = hashlib.sha256(f"{secret}|truemarket-user-keys-v1".encode("utf-8")).digest()
     return Fernet(base64.urlsafe_b64encode(digest))
+
+try:
+    from tmclient import LOW_LIQ_SYMBOLS as LOW_LIQ_SYMBOLS_FOR_POINTS
+except Exception:  # noqa: BLE001
+    LOW_LIQ_SYMBOLS_FOR_POINTS = {"AAPLC", "MSFTC", "AMZNC", "SNDKC", "ANTC", "AMDC", "HOODC", "SPY", "QQQ", "MSTR", "TSLA", "NVDA"}
+
+
+def _dec(v, default: str = "0") -> Decimal:
+    try:
+        if v in (None, ""):
+            return Decimal(default)
+        d = Decimal(str(v))
+        return d if d.is_finite() else Decimal(default)
+    except Exception:  # noqa: BLE001
+        return Decimal(default)
+
+
+def utc_day_start(now: float | None = None) -> float:
+    dt = datetime.fromtimestamp(now if now is not None else time.time(), tz=timezone.utc)
+    return datetime(dt.year, dt.month, dt.day, tzinfo=timezone.utc).timestamp()
+
+
+def _maker_part(o: dict, notional: Decimal) -> Decimal:
+    mn = o.get("maker_notional")
+    if mn not in (None, ""):
+        try:
+            return min(max(Decimal(str(mn)), Decimal(0)), notional)
+        except Exception:  # noqa: BLE001
+            pass
+    return notional if o.get("liquidity") == "maker" else Decimal(0)
+
+
+def aggregate_performance(rows: list[dict], timeframe: str = "all", now: float | None = None) -> dict:
+    """Aggregate filled orders (chronological) into dashboard metrics.
+
+    Realized P&L uses average cost per symbol over the full history so a sell today that closes a
+    position opened earlier is measured against its real cost; only sells executed inside the
+    timeframe count toward that timeframe's realized P&L. Volume, maker/taker split, points and
+    fills count only fills inside the timeframe.
+    """
+    timeframe = "today" if str(timeframe).lower() in ("today", "day", "1d") else "all"
+    since = utc_day_start(now) if timeframe == "today" else None
+
+    def blank() -> dict:
+        return {"volume": Decimal(0), "maker_volume": Decimal(0), "taker_volume": Decimal(0),
+                "maker_points": Decimal(0), "taker_points": Decimal(0), "points": Decimal(0),
+                "realized_pnl": Decimal(0), "fills": 0, "buys": 0, "sells": 0, "fees": Decimal(0)}
+
+    tot = blank()
+    pairs: dict[str, dict] = {}
+    pos: dict[str, list[Decimal]] = {}
+    for o in rows:
+        fq = _dec(o.get("filled_qty"))
+        if fq <= 0:
+            continue
+        sym = str(o.get("symbol") or "?").upper()
+        px = _dec(o.get("avg_price") or o.get("price"))
+        fee = _dec(o.get("fee"))
+        ts = float(o.get("updated_at") or o.get("created_at") or 0)
+        in_range = since is None or ts >= since
+        p = pairs.setdefault(sym, blank())
+        q, c = pos.get(sym, [Decimal(0), Decimal(0)])
+        if o.get("side") == "buy":
+            q += fq
+            c += fq * px + fee
+            if in_range:
+                tot["buys"] += 1
+                p["buys"] += 1
+        else:
+            if q > 0:
+                avg = c / q
+                closed = min(fq, q)
+                trade_pnl = (px - avg) * closed - fee
+            else:
+                avg = px
+                closed = Decimal(0)
+                trade_pnl = -fee
+            if in_range:
+                tot["realized_pnl"] += trade_pnl
+                p["realized_pnl"] += trade_pnl
+                tot["sells"] += 1
+                p["sells"] += 1
+            q -= closed
+            c = avg * q if q > 0 else Decimal(0)
+        pos[sym] = [q, c]
+        if not in_range:
+            continue
+        n = fq * px
+        m = _maker_part(o, n)
+        tk = n - m
+        mult = Decimal(10) if sym in LOW_LIQ_SYMBOLS_FOR_POINTS else Decimal(1)
+        stored_pts = o.get("points")
+        if stored_pts not in (None, ""):
+            pts = _dec(stored_pts)
+            w_m, w_t = m * 3, tk
+            if w_m + w_t > 0:
+                mp = pts * w_m / (w_m + w_t)
+            else:
+                mp = pts if o.get("liquidity") == "maker" else Decimal(0)
+        else:
+            mp = m * 3 * mult
+            pts = mp + tk * mult
+        for t in (tot, p):
+            t["volume"] += n
+            t["maker_volume"] += m
+            t["taker_volume"] += tk
+            t["maker_points"] += mp
+            t["points"] += pts
+            t["taker_points"] += pts - mp
+            t["fills"] += 1
+            t["fees"] += fee
+
+    def finish(t: dict) -> dict:
+        vol = t["volume"]
+        t["maker_ratio"] = (t["maker_volume"] / vol * 100) if vol > 0 else Decimal(0)
+        t["pnl_per_1k"] = (t["realized_pnl"] / vol * 1000) if vol > 0 else Decimal(0)
+        t["pnl_bps"] = (t["realized_pnl"] / vol * 10000) if vol > 0 else Decimal(0)
+        t["points_per_cost"] = (t["points"] / -t["realized_pnl"]) if t["realized_pnl"] < 0 else None
+        return t
+
+    finish(tot)
+    pair_rows = []
+    for sym, p in pairs.items():
+        if p["fills"] == 0 and p["realized_pnl"] == 0:
+            continue
+        finish(p)
+        p["symbol"] = sym
+        pair_rows.append(p)
+    pair_rows.sort(key=lambda x: (-x["volume"], x["symbol"]))
+    tot["pairs"] = pair_rows
+    tot["timeframe"] = timeframe
+    tot["since"] = since
+    return tot
 
 
 class Store:
@@ -308,6 +443,12 @@ class Store:
         with self._lock:
             return [dict(r) for r in self.conn.execute(q, args).fetchall()]
 
+    def performance_stats(self, mode: str, timeframe: str = "all", user_id: str | None = None,
+                          now: float | None = None) -> dict:
+        out = aggregate_performance(self.filled_orders_chrono(mode, user_id=user_id), timeframe, now)
+        out["mode"] = mode
+        return out
+
     def filled_orders_chrono(self, mode: str, user_id: str | None = None) -> list[dict]:
         with self._lock:
             if user_id is not None:
@@ -402,6 +543,9 @@ class UserStore:
 
     def filled_orders_chrono(self, mode: str) -> list[dict]:
         return self._store.filled_orders_chrono(mode, user_id=self.user_id)
+
+    def performance_stats(self, mode: str, timeframe: str = "all", now: float | None = None) -> dict:
+        return self._store.performance_stats(mode, timeframe, user_id=self.user_id, now=now)
 
     def insert_cycle(self, **c) -> int:
         c["user_id"] = self.user_id

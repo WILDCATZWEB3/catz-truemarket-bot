@@ -1243,6 +1243,206 @@ async def test_owner_byo_key_connect():
                 os.environ[k] = val
 
 
+async def test_stats_dashboard_and_pnl_card():
+    print("\n== 11. Stats dashboard aggregation, /stats, /pnlcard and shareable P&L card ==")
+    import io as _io
+    import bot
+    import pnl_card
+    from PIL import Image
+
+    day = 86400
+    now = 1797725697.0  # fixed 'now' inside 2026-12-20 UTC
+    today0 = store_day0 = None
+    from store import utc_day_start
+    t0 = utc_day_start(now)
+    tmp = tempfile.mkdtemp(prefix="tmstats-")
+    st = Store(os.path.join(tmp, "s.db"))
+    A = st.for_user(1001)
+    B = st.for_user(2002)
+
+    def add(us, oid, mode, sym, side, qty, px, ts, liq="taker", fee="0", maker_notional=None, points=None):
+        us.insert_order(id=oid, mode=mode, symbol=sym, side=side, type="limit", price=str(px), qty=str(qty),
+                        filled_qty=str(qty), avg_price=str(px), status="complete", liquidity=liq, fee=fee,
+                        source="auto")
+        fields = {}
+        if maker_notional is not None:
+            fields["maker_notional"] = str(maker_notional)
+        if points is not None:
+            fields["points"] = str(points)
+        if fields:
+            us.update_order(oid, **fields)
+        us.set_updated_at(oid, ts)
+
+    # Yesterday: buy 1 QQQ @100 (taker). Today: sell 1 QQQ @110 (maker) -> realized +10 today vs yesterday's cost.
+    add(A, "a1", "live", "QQQ", "buy", 1, 100, t0 - day / 2, "taker")
+    add(A, "a2", "live", "QQQ", "sell", 1, 110, t0 + 3600, "maker")
+    # Today: NVDA buy 2 @50 taker, sell 2 @49 taker -> -2
+    add(A, "a3", "live", "NVDA", "buy", 2, 50, t0 + 4000, "taker")
+    add(A, "a4", "live", "NVDA", "sell", 2, 49, t0 + 5000, "taker")
+    # Today: mixed order TSLA buy 1 @200, half maker
+    add(A, "a5", "live", "TSLA", "buy", 1, 200, t0 + 6000, "mixed", maker_notional=100)
+    # Dry-run fills must not leak into live stats
+    add(A, "d1", "dry", "SPY", "buy", 1, 700, t0 + 100, "maker")
+    # Other user
+    add(B, "b1", "live", "MSTR", "buy", 1, 60, t0 + 100, "maker")
+
+    allt = A.performance_stats("live", "all", now=now)
+    today = A.performance_stats("live", "today", now=now)
+    check("stats all-time volume sums live fills only", allt["volume"] == D("608") and allt["fills"] == 5,
+          f"vol={allt['volume']} fills={allt['fills']}")
+    check("stats all-time realized P&L (QQQ +10, NVDA -2)", allt["realized_pnl"] == D("8"), str(allt["realized_pnl"]))
+    check("stats maker/taker split incl. mixed maker_notional",
+          allt["maker_volume"] == D("210") and allt["taker_volume"] == D("398"),
+          f"maker={allt['maker_volume']} taker={allt['taker_volume']}")
+    check("stats maker ratio", abs(allt["maker_ratio"] - D("210") / D("608") * 100) < D("0.0001"))
+    check("stats net per $1k volume", abs(allt["pnl_per_1k"] - D("8") / D("608") * 1000) < D("0.0001"),
+          str(allt["pnl_per_1k"]))
+    check("stats today volume excludes yesterday", today["volume"] == D("508") and today["fills"] == 4,
+          f"vol={today['volume']} fills={today['fills']}")
+    check("stats today realized P&L uses earlier cost basis (sell today of yesterday's buy)",
+          today["realized_pnl"] == D("8"), str(today["realized_pnl"]))
+    exp_pts = D("100") * 10 + D("110") * 10 * 3 + D("100") * 10 + D("98") * 10 + (D("100") * 3 + D("100")) * 10
+    check("stats Arena points: 3x maker, 1x taker, x10 low-liquidity books",
+          abs(allt["points"] - exp_pts) < D("0.001") and abs(allt["maker_points"] + allt["taker_points"] - allt["points"]) < D("0.001"),
+          f"{allt['points']} vs {exp_pts}; maker={allt['maker_points']} taker={allt['taker_points']}")
+    syms = [p["symbol"] for p in allt["pairs"]]
+    check("per-pair breakdown sorted by volume", syms == ["QQQ", "TSLA", "NVDA"], str(syms))
+    nv = next(p for p in allt["pairs"] if p["symbol"] == "NVDA")
+    check("per-pair realized P&L and maker %", nv["realized_pnl"] == D("-2") and nv["maker_ratio"] == 0,
+          f"{nv['realized_pnl']} {nv['maker_ratio']}")
+    dry = A.performance_stats("dry", "all", now=now)
+    check("dry-run stats kept separate from live", dry["fills"] == 1 and dry["volume"] == D("700") and allt["fills"] == 5)
+    bs = B.performance_stats("live", "all", now=now)
+    check("stats are isolated per user", bs["fills"] == 1 and bs["volume"] == D("60"), f"{bs['fills']} {bs['volume']}")
+    empty = st.for_user(3003).performance_stats("live", "today", now=now)
+    check("empty stats state is all zeros with no pairs",
+          empty["fills"] == 0 and empty["volume"] == 0 and empty["pairs"] == [] and empty["pnl_per_1k"] == 0)
+    loss = A.performance_stats("live", "today", now=now)
+    neg = dict(loss)
+    check("points per $1 cost only when net P&L negative", allt["points_per_cost"] is None)
+
+    # ---- P&L card rendering ----
+    def png_info(b):
+        im = Image.open(_io.BytesIO(b))
+        im.load()
+        return im
+
+    pos_stats = dict(allt)
+    img_pos = png_info(pnl_card.render_pnl_card(pos_stats, "ALL-TIME", "LIVE"))
+    neg_stats = dict(today)
+    neg_stats["realized_pnl"] = D("-3.21")
+    img_neg = png_info(pnl_card.render_pnl_card(neg_stats, "TODAY", "LIVE"))
+    img_empty = png_info(pnl_card.render_pnl_card(empty, "TODAY", "DRY-RUN"))
+    check("P&L card renders valid 1200x675 PNG (positive P&L)", img_pos.format == "PNG" and img_pos.size == (1200, 675))
+    check("P&L card renders valid 1200x675 PNG (negative P&L)", img_neg.format == "PNG" and img_neg.size == (1200, 675))
+    check("P&L card renders empty/zero state without crashing", img_empty.format == "PNG" and img_empty.size == (1200, 675))
+    # positive vs negative cards use different accent glow -> images differ
+    check("positive and negative P&L cards are visually distinct",
+          pnl_card.render_pnl_card(pos_stats, "ALL-TIME", "LIVE") != pnl_card.render_pnl_card(neg_stats, "ALL-TIME", "LIVE"))
+    check("card money formatting: signed USD and per $1k",
+          pnl_card.fmt_usd_signed(D("12.45")) == "+$12.45" and pnl_card.fmt_usd_signed(D("-1.8")) == "-$1.80"
+          and pnl_card.fmt_per_1k(D("-0.42")) == "-$0.42 / $1k")
+    import inspect
+    src = inspect.getsource(pnl_card)
+    check("card renderer never reads user IDs, API keys or balances",
+          not any(k in src for k in ("user_id", "api_key", "private_key", "balances")))
+
+    # ---- bot handlers ----
+    class Sent:
+        items: list = []
+        photos: list = []
+
+    class Chat:
+        def __init__(self, cid):
+            self.id = cid
+            self.type = "private"
+        async def send_message(self, text, reply_markup=None, parse_mode=None):
+            Sent.items.append((text, reply_markup))
+        async def send_photo(self, photo=None, caption=None, parse_mode=None, reply_markup=None, filename=None):
+            Sent.photos.append((photo.read(), caption, reply_markup))
+
+    class Msg:
+        async def reply_text(self, text, reply_markup=None, parse_mode=None):
+            Sent.items.append((text, reply_markup))
+
+    class Q:
+        def __init__(self, data):
+            self.data = data
+        async def answer(self, *a, **k):
+            return None
+        async def edit_message_text(self, text, reply_markup=None, parse_mode=None):
+            Sent.items.append((text, reply_markup))
+
+    class Upd:
+        def __init__(self, uid, data=None):
+            self.callback_query = Q(data) if data else None
+            self.effective_message = Msg()
+            self.effective_user = type("Usr", (), {"id": uid})()
+            self.effective_chat = Chat(uid)
+
+    def ctx_for(app, args=None):
+        return type("Ctx", (), {"args": args or [], "application": app, "user_data": {}})()
+
+    def cbs(kb):
+        return [b.callback_data for row in kb.inline_keyboard for b in row] if kb is not None else []
+
+    saved_owner = os.environ.get("OWNER_TELEGRAM_USER_ID")
+    saved_pub = os.environ.get("PUBLIC_MODE")
+    os.environ["OWNER_TELEGRAM_USER_ID"] = "1001"
+    os.environ["PUBLIC_MODE"] = "true"
+    try:
+        eng = Engine(TrueMarketsClient(None), A, dry_run_default=True)
+        eng.mode = "dry"
+        app = bot.build_app("123456:STATS-TEST", eng, st)
+        check("/pnlcard command registered", "pnlcard" in bot.COMMANDS)
+        menu_cbs = [b.callback_data for row in bot.main_menu().inline_keyboard for b in row]
+        check("main menu has Stats button", "stats" in menu_cbs)
+
+        Sent.items = []
+        await bot.cmd_stats(Upd(1001), ctx_for(app, ["all"]))
+        text, kb = Sent.items[-1]
+        c = cbs(kb)
+        check("/stats all renders dashboard with timeframe toggles, refresh, share card and menu",
+              "All-time" in text and "DRY-RUN" in text and "SPY" in text and "QQQ" not in text
+              and {"stats:today", "stats:all", "pnlcard:all", "menu"} <= set(c), f"cbs={c} text={text[:80]}")
+        Sent.items = []
+        await bot.on_callback(Upd(1001, "stats:today"), ctx_for(app))
+        check("stats:today callback switches to Today", "Today (UTC)" in Sent.items[-1][0])
+        Sent.items = []
+        await bot.on_callback(Upd(1001, "stats"), ctx_for(app))
+        check("menu Stats button opens the dashboard", "📊 Stats" in Sent.items[-1][0] and "stats:all" in cbs(Sent.items[-1][1]))
+        Sent.items = []
+        await bot.cmd_stats(Upd(1001), ctx_for(app, ["weekly"]))
+        check("/stats rejects unknown timeframe", "Usage: /stats" in Sent.items[-1][0])
+
+        Sent.photos = []
+        await bot.cmd_pnlcard(Upd(1001), ctx_for(app, ["all"]))
+        ok_photo = len(Sent.photos) == 1 and png_info(Sent.photos[0][0]).size == (1200, 675)
+        cap = Sent.photos[0][1] if Sent.photos else ""
+        pc = cbs(Sent.photos[0][2]) if Sent.photos else []
+        check("/pnlcard all sends a 1200x675 PNG with caption and switch buttons",
+              ok_photo and "All-time" in cap and "pnlcard:today" in pc and "menu" in pc, f"cap={cap} cbs={pc}")
+        check("P&L card caption contains no Telegram user ID", "1001" not in cap)
+        Sent.photos = []
+        await bot.on_callback(Upd(1001, "pnlcard:today"), ctx_for(app))
+        check("📸 Share P&L Card button (pnlcard:today) sends Today card",
+              len(Sent.photos) == 1 and "Today (UTC)" in Sent.photos[0][1])
+        Sent.photos = []
+        await bot.cmd_pnlcard(Upd(1001), ctx_for(app))
+        check("/pnlcard without args picks Today when today has fills, else All-time",
+              len(Sent.photos) == 1 and ("Today (UTC)" in Sent.photos[0][1] or "All-time" in Sent.photos[0][1]))
+    finally:
+        if saved_owner is None:
+            os.environ.pop("OWNER_TELEGRAM_USER_ID", None)
+        else:
+            os.environ["OWNER_TELEGRAM_USER_ID"] = saved_owner
+        if saved_pub is None:
+            os.environ.pop("PUBLIC_MODE", None)
+        else:
+            os.environ["PUBLIC_MODE"] = saved_pub
+    st.close()
+
+
 async def main() -> int:
     test_rules()
     client = TrueMarketsClient(None)
@@ -1258,6 +1458,7 @@ async def main() -> int:
     await test_persistence_and_shutdown()
     await test_key_and_live_hardening()
     await test_owner_byo_key_connect()
+    await test_stats_dashboard_and_pnl_card()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     print(f"\n==== {passed}/{len(RESULTS)} checks passed ====")
     for n, ok, d in RESULTS:

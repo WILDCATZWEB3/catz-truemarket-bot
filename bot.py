@@ -5,6 +5,7 @@ Limit-order manual trading + automated 2-minute buy/sell loop, dry-run by defaul
 from __future__ import annotations
 
 import asyncio
+import io
 import base64
 import html
 import json
@@ -24,6 +25,7 @@ import rules
 from engine import Engine, TradeError, maker_share, to_dec, usd
 from rules import D, fmt
 from store import Store
+import pnl_card
 from tmauth import AuthError, TrueMarketsAuth, load_key_from_env, parse_key_bundle
 from tmclient import ARENA_SYMBOLS, LOW_LIQ_SYMBOLS, TMError, TrueMarketsClient
 
@@ -500,16 +502,120 @@ async def positions_text(engine: Engine) -> str:
     return text
 
 
-async def stats_text(engine: Engine) -> str:
-    st = await engine.stats()
-    return (f"<b>Stats</b> · {mode_tag(engine)}\n"
-            f"Fills: {st['fills']} · auto cycles: {st['cycles']}\n"
-            f"Volume: {usd(st['volume'])} (maker {usd(st['maker_volume'])}, taker {usd(st['taker_volume'])})\n"
-            f"Realized PnL: {usd(st['realized_pnl'])}\n"
-            f"Today: volume {usd(st['today_volume'])}, PnL {usd(st['today_pnl'])}\n"
-            f"Est. Arena points: {st['points']:,.1f}\n"
-            f"<i>Estimate from this bot's fills: 3 pts/$ maker, 1 pt/$ taker, ×10 on low-liquidity books. "
-            f"Setter weighting isn't documented.</i>")
+def _signed_usd(x) -> str:
+    x = D(x)
+    return ("+" if x > 0 else ("-" if x < 0 else "")) + usd(abs(x))
+
+
+def _per_1k(x) -> str:
+    return f"{_signed_usd(x)} / $1k"
+
+
+def normalize_timeframe(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    r = raw.strip().lower()
+    if r in ("today", "day", "1d", "daily"):
+        return "today"
+    if r in ("all", "all-time", "alltime", "total"):
+        return "all"
+    return None
+
+
+def timeframe_label(tf: str) -> str:
+    return "Today (UTC)" if tf == "today" else "All-time"
+
+
+async def dashboard_stats(engine: Engine, timeframe: str | None = None) -> dict:
+    """Performance stats for the engine's current mode (live and dry-run never mixed)."""
+    if not engine.is_dry:
+        try:
+            await engine.sync_live_fills()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("stats live fill sync failed: %s", type(exc).__name__)
+    mode = engine.mode
+    if timeframe is None:
+        today = engine.store.performance_stats(mode, "today")
+        timeframe = "today" if today["fills"] else "all"
+        st = today if timeframe == "today" else engine.store.performance_stats(mode, "all")
+    else:
+        st = engine.store.performance_stats(mode, timeframe)
+    st["mode"] = mode
+    return st
+
+
+def stats_keyboard(tf: str) -> InlineKeyboardMarkup:
+    today_lbl = "• Today •" if tf == "today" else "Today"
+    all_lbl = "• All-Time •" if tf == "all" else "All-Time"
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(today_lbl, callback_data="stats:today"),
+         InlineKeyboardButton(all_lbl, callback_data="stats:all")],
+        [InlineKeyboardButton("🔄 Refresh", callback_data=f"stats:{tf}"),
+         InlineKeyboardButton("📸 Share P&L Card", callback_data=f"pnlcard:{tf}")],
+        [InlineKeyboardButton("🏠 Menu", callback_data="menu")],
+    ])
+
+
+def pnl_card_keyboard(tf: str) -> InlineKeyboardMarkup:
+    other = "all" if tf == "today" else "today"
+    other_lbl = "All-Time card" if other == "all" else "Today card"
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"📸 {other_lbl}", callback_data=f"pnlcard:{other}"),
+         InlineKeyboardButton("📊 Stats", callback_data=f"stats:{tf}")],
+        [InlineKeyboardButton("🏠 Menu", callback_data="menu")],
+    ])
+
+
+async def stats_text(engine: Engine, timeframe: str | None = None) -> tuple[str, str]:
+    st = await dashboard_stats(engine, timeframe)
+    tf = st["timeframe"]
+    lines = [f"<b>📊 Stats · {timeframe_label(tf)}</b> · {mode_tag(engine)}", ""]
+    if not st["fills"]:
+        lines.append("No completed fills in this period yet.")
+        lines.append("")
+    pnl = D(st["realized_pnl"])
+    bps = D(st["pnl_bps"])
+    lines.append(f"<b>Realized P&amp;L:</b> {_signed_usd(pnl)}  ({'+' if bps > 0 else ''}{bps:,.1f} bps)")
+    lines.append(f"<b>Volume:</b> {usd(st['volume'])}")
+    lines.append(f"<b>Maker / Taker:</b> {usd(st['maker_volume'])} / {usd(st['taker_volume'])}  ·  "
+                 f"maker ratio <b>{D(st['maker_ratio']):,.1f}%</b>")
+    lines.append(f"<b>Net per $1k volume:</b> {_per_1k(st['pnl_per_1k'])}")
+    pts_line = (f"<b>Arena points:</b> {D(st['points']):,.1f}  "
+                f"(3× maker {D(st['maker_points']):,.1f} · 1× taker {D(st['taker_points']):,.1f})")
+    lines.append(pts_line)
+    if st.get("points_per_cost") is not None:
+        lines.append(f"<b>Points per $1 cost:</b> {D(st['points_per_cost']):,.0f}")
+    lines.append(f"<b>Fills:</b> {st['fills']}  ({st['buys']} buys · {st['sells']} sells)  ·  fees {usd(st['fees'])}")
+    if st["pairs"]:
+        lines.append("")
+        lines.append("<b>Per pair</b> (by volume):")
+        lines.append("<pre>")
+        lines.append(f"{'Pair':<7}{'Volume':>10}{'Mkr%':>6}{'PnL':>9}{'Points':>9}")
+        for p in st["pairs"][:10]:
+            lines.append(f"{p['symbol']:<7}{usd(p['volume']):>10}{D(p['maker_ratio']):>5.0f}%"
+                         f"{_signed_usd(p['realized_pnl']):>9}{D(p['points']):>9,.0f}")
+        lines.append("</pre>")
+        if len(st["pairs"]) > 10:
+            lines.append(f"<i>+{len(st['pairs']) - 10} more pairs</i>")
+    lines.append("")
+    lines.append("<i>Realized P&amp;L uses average cost incl. fees. Points: 3/$ maker, 1/$ taker, ×10 on "
+                 "low-liquidity books. Live and dry-run are tracked separately.</i>")
+    return "\n".join(lines), tf
+
+
+async def send_pnl_card(update: Update, engine: Engine, timeframe: str | None = None) -> None:
+    st = await dashboard_stats(engine, timeframe)
+    tf = st["timeframe"]
+    png = await asyncio.to_thread(
+        pnl_card.render_pnl_card, st, "TODAY" if tf == "today" else "ALL-TIME",
+        "DRY-RUN" if engine.is_dry else "LIVE", "@Truemarketautobot")
+    caption = (f"📸 <b>P&amp;L Card · {timeframe_label(tf)}</b> · {mode_tag(engine)}\n"
+               f"Realized P&amp;L {_signed_usd(st['realized_pnl'])} · Volume {usd(st['volume'])} · "
+               f"Arena points {D(st['points']):,.0f}")
+    chat = update.effective_chat
+    await chat.send_photo(photo=io.BytesIO(png), caption=caption, parse_mode=ParseMode.HTML,
+                          reply_markup=pnl_card_keyboard(tf),
+                          filename=f"pnl-card-{tf}.png")
 
 
 async def volume_text(engine: Engine) -> str:
@@ -813,7 +919,29 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard(update, context):
         return
     engine = E(context, update)
-    await reply(update, await stats_text(engine), menu_for(context, update, engine))
+    args = list(context.args or [])
+    tf = normalize_timeframe(args[0]) if args else None
+    if args and tf is None:
+        await reply(update, "Usage: /stats [today|all]")
+        return
+    text, tf = await stats_text(engine, tf)
+    await reply(update, text, stats_keyboard(tf))
+
+
+async def cmd_pnlcard(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await guard(update, context):
+        return
+    engine = E(context, update)
+    args = list(context.args or [])
+    tf = normalize_timeframe(args[0]) if args else None
+    if args and tf is None:
+        await reply(update, "Usage: /pnlcard [today|all]")
+        return
+    try:
+        await send_pnl_card(update, engine, tf)
+    except Exception as exc:  # noqa: BLE001
+        log.exception("pnl card failed")
+        await reply(update, f"❌ Could not render the P&amp;L card ({esc(type(exc).__name__)}).")
 
 
 async def start_auto_and_reply(update: Update, engine: Engine, sym: str, amount: Decimal, delay: float,
@@ -1257,8 +1385,17 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await reply(update, text, positions_keyboard(held))
         elif data == "volume":
             await reply(update, await volume_text(engine), menu)
-        elif data == "stats":
-            await reply(update, await stats_text(engine), menu)
+        elif data == "stats" or data.startswith("stats:"):
+            tf = normalize_timeframe(data.split(":", 1)[1]) if ":" in data else None
+            text, tf = await stats_text(engine, tf)
+            await reply(update, text, stats_keyboard(tf))
+        elif data.startswith("pnlcard:"):
+            tf = normalize_timeframe(data.split(":", 1)[1])
+            try:
+                await send_pnl_card(update, engine, tf)
+            except Exception as exc:  # noqa: BLE001
+                log.exception("pnl card failed")
+                await reply(update, f"❌ Could not render the P&amp;L card ({esc(type(exc).__name__)}).")
         elif data == "limits":
             await reply(update, limits_text(engine), menu)
         elif data == "autostatus":
@@ -1362,6 +1499,7 @@ COMMANDS = {
     "positions": cmd_positions, "volume": cmd_volume, "stats": cmd_stats, "auto": cmd_auto, "stop": cmd_stop,
     "mode": cmd_mode, "limits": cmd_limits, "setlimit": cmd_setlimit,
     "connect": cmd_connect, "disconnect": cmd_disconnect,
+    "pnlcard": cmd_pnlcard,
 }
 
 
@@ -1511,7 +1649,8 @@ def build_app(token: str, engine: Engine, store: Store) -> Application:
                 BotCommand("balance", "Balances"),
                 BotCommand("positions", "Positions (with Sell & Refresh)"),
                 BotCommand("volume", "Traded volume"),
-                BotCommand("stats", "Stats"),
+                BotCommand("stats", "📊 Stats: P&L, volume, maker ratio, Arena points"),
+                BotCommand("pnlcard", "📸 Shareable P&L card image"),
             ])
         except Exception as exc:  # noqa: BLE001
             log.warning("set_my_commands failed: %s", type(exc).__name__)

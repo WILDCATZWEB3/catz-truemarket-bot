@@ -3,3 +3,4 @@ httpx>=0.27,<1
 cryptography>=42
 truemarkets>=0.4.0
 websockets
+pillow>=10
