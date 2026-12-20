@@ -622,7 +622,9 @@ def _attach_user_notify(application: Application, engine: Engine, owner: bool) -
 def get_user_engine(application: Application, user_id: int) -> Engine:
     store: Store = application.bot_data["store"]
     owner_engine: Engine = application.bot_data["owner_engine"]
-    if is_owner(store, user_id) or not is_public_mode():
+    # The owner (and, outside public mode, every allowed user) uses the server env key only when one
+    # is actually configured. Without TRUEMARKET_API_KEY_JSON the owner can bring their own key via /connect.
+    if owner_engine.client.has_key and (is_owner(store, user_id) or not is_public_mode()):
         return owner_engine
     engines: dict[int, Engine] = application.bot_data.setdefault("engines", {})
     if user_id in engines:
@@ -631,7 +633,11 @@ def get_user_engine(application: Application, user_id: int) -> Engine:
     base_url = shared.base_url
     primary_secret, fallback_secret = get_encryption_secrets(application)
     auth = None
-    user_store = store.for_user(user_id)
+    if is_owner(store, user_id):
+        # Share the owner engine's store view so existing owner history/settings stay visible.
+        user_store = owner_engine.store
+    else:
+        user_store = store.for_user(user_id)
     if primary_secret:
         saved = store.load_user_key(user_id, primary_secret, fallback_secret=fallback_secret)
         if saved:
@@ -660,11 +666,14 @@ def E(context, update: Update | None = None) -> Engine:
     return context.application.bot_data["engine"]
 
 
+def menu_uses_server_key(context, engine: Engine) -> bool:
+    """True when this engine trades with the server env API key (so no Disconnect button)."""
+    return engine is context.application.bot_data.get("owner_engine") and bool(engine.client.has_key)
+
+
 def menu_for(context, update: Update, engine: Engine | None = None) -> InlineKeyboardMarkup:
     eng = engine or E(context, update)
-    store: Store = context.application.bot_data["store"]
-    uid = update.effective_user.id if update.effective_user else 0
-    return main_menu(eng, owner=is_owner(store, uid) or not is_public_mode())
+    return main_menu(eng, owner=menu_uses_server_key(context, eng))
 
 
 async def reply(update: Update, text: str, kb=None):
@@ -685,11 +694,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     store: Store = context.application.bot_data["store"]
     uid = update.effective_user.id
     engine = E(context, update)
-    owner = is_owner(store, uid) or not is_public_mode()
+    owner = menu_uses_server_key(context, engine)
     if not is_public_mode() and not allowed_ids_from_env() and not store.get_setting("owner_id"):
         extra = (f"\n\nYour Telegram user ID is <code>{uid}</code>. "
                  "Tap 🔒 Lock to restrict this bot to you, or set ALLOWED_TELEGRAM_USER_IDS.")
-        kb = list(main_menu(engine, owner=True).inline_keyboard) + [[InlineKeyboardButton("🔒 Lock bot to me", callback_data="lock")]]
+        kb = list(main_menu(engine, owner=menu_uses_server_key(context, engine)).inline_keyboard) + [[InlineKeyboardButton("🔒 Lock bot to me", callback_data="lock")]]
         await reply(update, HELP + f"\nMode: {mode_tag(engine)}" + extra, InlineKeyboardMarkup(kb))
         return
     extra = ""
@@ -991,7 +1000,8 @@ async def disconnect_user(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     store: Store = context.application.bot_data["store"]
     uid = update.effective_user.id
     context.user_data["awaiting_key"] = False
-    if is_owner(store, uid) and not store.has_user_key(uid):
+    owner_engine_env: Engine = context.application.bot_data["owner_engine"]
+    if is_owner(store, uid) and owner_engine_env.client.has_key and not store.has_user_key(uid):
         engine = E(context, update)
         await reply(update, "ℹ️ Your owner API key is loaded from the server environment, not stored in the database.",
                     menu_for(context, update, engine))
@@ -1129,7 +1139,8 @@ async def on_key_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     store: Store = context.application.bot_data["store"]
     uid = update.effective_user.id
-    if is_owner(store, uid):
+    owner_engine_env: Engine = context.application.bot_data["owner_engine"]
+    if is_owner(store, uid) and owner_engine_env.client.has_key:
         context.user_data["awaiting_key"] = False
         engine = E(context, update)
         await update.effective_chat.send_message(
@@ -1361,19 +1372,21 @@ async def restore_persisted_state(application: Application) -> dict:
     oid = owner_user_id(store)
     results: dict[str, dict] = {}
 
-    owner_res = await owner_engine.resume_persisted_loops()
+    owner_byo = oid is not None and not owner_engine.client.has_key
+    owner_runner: Engine = get_user_engine(application, int(oid)) if owner_byo else owner_engine
+    owner_res = await owner_runner.resume_persisted_loops()
     results[str(oid if oid is not None else "0")] = owner_res
     if owner_res["resumed"]:
         syms = ", ".join(f"{r['symbol']} ({r['strategy']})" for r in owner_res["resumed"])
-        await owner_engine.say(f"♻️ Resumed persisted auto loop(s) after restart: {syms}")
+        await owner_runner.say(f"♻️ Resumed persisted auto loop(s) after restart: {syms}")
     if owner_res["blocked_by_kill_switch"]:
         syms = ", ".join(r["symbol"] for r in owner_res["blocked_by_kill_switch"])
-        await owner_engine.say(f"🛑 Kill switch is active after restart — did not resume: {syms}")
+        await owner_runner.say(f"🛑 Kill switch is active after restart — did not resume: {syms}")
     if owner_res["held_alerts"]:
         syms = ", ".join(f"{r['symbol']} ({fmt(r['position_qty'])})" for r in owner_res["held_alerts"])
-        await owner_engine.say(f"⚠️ Unclosed loop position(s) found after restart: {syms}. Check /positions.")
+        await owner_runner.say(f"⚠️ Unclosed loop position(s) found after restart: {syms}. Check /positions.")
 
-    if is_public_mode():
+    if is_public_mode() or not owner_engine.client.has_key:
         persisted_uids = {str(r["user_id"]) for r in store.list_auto_loops(active_only=False)}
         owner_str = str(oid) if oid is not None else "0"
         for uid_str in persisted_uids:

@@ -403,17 +403,18 @@ async def test_bot() -> None:
     check("/auto with no args opens the Auto Trade picker", "Step 1/3" in u.effective_message.sent[-1][0])
     u = U("ag:TSLAC:10:2")
     await bot.on_callback(u, Ctx())
-    started = "TSLAC" in engine.jobs
+    actor = bot.get_user_engine(app, 111)
+    started = "TSLAC" in actor.jobs
     check("▶️ Start Auto Trade button starts the loop", started, (Msg.sent or [("?", None)])[-1][0][:80])
     await asyncio.sleep(3)
     u = U("autostop")
     await bot.on_callback(u, Ctx())
-    check("🛑 Stop Auto button stops the loop", "TSLAC" not in engine.jobs and not engine.auto_status())
+    check("🛑 Stop Auto button stops the loop", "TSLAC" not in actor.jobs and not actor.auto_status())
     _, holdings, _ = engine.paper_state()
     check("Stop Auto leaves no held loop position", holdings.get("TSLAC", D(0)) == 0, f"held={holdings.get('TSLAC', D(0))}")
     u = U()
     await bot.cmd_auto(u, Ctx(["NVDAC", "5", "1", "1", "taker"]))
-    job = engine.jobs.get("NVDAC")
+    job = bot.get_user_engine(app, 111).jobs.get("NVDAC")
     if job:
         await asyncio.wait_for(job.task, timeout=60)
     check("/auto SYMBOL USD DELAY MAX_CYCLES one-line start works", job is not None and job.cycles_done == 1,
@@ -689,9 +690,9 @@ async def test_maker_first_quoting():
             self.ask = ask
         async def arena_assets(self):
             return {"NVDAC": {"id": "asset-nvda", "symbol": "NVDAC", "tradeable": True, "order_types": ["limit", "market"]}}
-        async def book(self, symbol: str):
+        async def book(self, symbol: str, **kw):
             return {"bid": self.bid, "ask": self.ask, "last_trade": (self.bid + self.ask) / 2}
-        async def price(self, symbol: str):
+        async def price(self, symbol: str, **kw):
             return {"last": (self.bid + self.ask) / 2, "change_24h_pct": D(0)}
         async def close(self):
             return None
@@ -817,12 +818,14 @@ async def test_persistence_and_shutdown():
             self.bid = D("100.000")
             self.ask = D("100.500")
             self.closed = False
+        async def assets(self, max_age: float = 60):
+            return [dict(a, venue="cefi") for a in (await self.arena_assets()).values()]
         async def arena_assets(self):
             return {"NVDAC": {"id": "asset-nvda", "symbol": "NVDAC", "tradeable": True, "order_types": ["limit", "market"]},
                     "TSLAC": {"id": "asset-tsla", "symbol": "TSLAC", "tradeable": True, "order_types": ["limit", "market"]}}
-        async def book(self, symbol: str):
+        async def book(self, symbol: str, **kw):
             return {"bid": self.bid, "ask": self.ask, "last_trade": (self.bid + self.ask) / 2}
-        async def price(self, symbol: str):
+        async def price(self, symbol: str, **kw):
             return {"last": (self.bid + self.ask) / 2, "change_24h_pct": D(0)}
         async def close(self):
             self.closed = True
@@ -896,11 +899,13 @@ async def test_persistence_and_shutdown():
         buys_before = len([o for o in st4.for_user(111).list_orders(mode="dry", symbol="NVDAC") if o["side"] == "buy"])
         app4 = bot.build_app("123456:RESTART-TEST", eng_res, st4)
         restored = await bot.restore_persisted_state(app4)
-        resumed_job = eng_res.jobs.get("NVDAC")
+        # No server env key here, so the owner's loops run on the owner's own per-user engine.
+        runner_res = bot.get_user_engine(app4, 111)
+        resumed_job = runner_res.jobs.get("NVDAC") or eng_res.jobs.get("NVDAC")
         if resumed_job and resumed_job.task:
             await asyncio.wait_for(resumed_job.task, timeout=15)
         buys_after = len([o for o in st4.for_user(111).list_orders(mode="dry", symbol="NVDAC") if o["side"] == "buy"])
-        _, h_after, _ = eng_res.paper_state()
+        _, h_after, _ = runner_res.paper_state()
         check("startup restore closes held loop position without placing duplicate buy",
               len(restored["111"]["resumed"]) == 1 and buys_after == buys_before and h_after.get("NVDAC", D(0)) == 0,
               f"buys={buys_before}->{buys_after} held={h_after.get('NVDAC', D(0))}")
@@ -1030,6 +1035,214 @@ async def test_key_and_live_hardening():
             os.environ["PUBLIC_MODE"] = old_pub
 
 
+
+async def test_owner_byo_key_connect():
+    print("\n== 10. Owner DM /connect when no server env API key (and env-key owner unchanged) ==")
+    import bot
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    saved = {k: os.environ.get(k) for k in ("OWNER_TELEGRAM_USER_ID", "PUBLIC_MODE", "KEY_ENCRYPTION_SECRET")}
+    os.environ["OWNER_TELEGRAM_USER_ID"] = "8739180241"
+    os.environ["PUBLIC_MODE"] = "true"
+    os.environ["KEY_ENCRYPTION_SECRET"] = "verify-owner-byo-secret"
+    OWNER = 8739180241
+
+    def bundle_for(kid: str) -> tuple[str, str]:
+        priv = ec.generate_private_key(ec.SECP256R1())
+        d_b64 = tmauth.b64u(priv.private_numbers().private_value.to_bytes(32, "big"))
+        return json.dumps({"key_id": kid, "algorithm": "ES256",
+                           "private_key": {"kty": "EC", "crv": "P-256", "d": d_b64}}), d_b64
+
+    class Sent:
+        items: list = []
+
+    class Msg:
+        def __init__(self, text=None, document=None):
+            self.text = text
+            self.document = document
+            self.deleted = False
+        async def reply_text(self, text, reply_markup=None, parse_mode=None):
+            Sent.items.append((text, reply_markup))
+        async def delete(self):
+            self.deleted = True
+
+    class Chat:
+        def __init__(self, cid):
+            self.id = cid
+            self.type = "private"
+        async def send_message(self, text, reply_markup=None, parse_mode=None):
+            Sent.items.append((text, reply_markup))
+
+    class Q:
+        def __init__(self, data):
+            self.data = data
+        async def answer(self, *a, **k):
+            return None
+        async def edit_message_text(self, text, reply_markup=None, parse_mode=None):
+            Sent.items.append((text, reply_markup))
+
+    class Upd:
+        def __init__(self, uid, text=None, data=None):
+            self.callback_query = Q(data) if data else None
+            self.effective_message = Msg(text)
+            self.message = self.effective_message
+            self.effective_user = type("Usr", (), {"id": uid})()
+            self.effective_chat = Chat(uid)
+
+    def ctx_for(app, args=None):
+        return type("Ctx", (), {"args": args or [], "application": app, "user_data": {}})()
+
+    def cbs(kb):
+        return [b.callback_data for row in kb.inline_keyboard for b in row] if kb is not None else []
+
+    orig_connect = bot.connect_user_key_raw
+    async def connect_no_remote(application, user_id, chat_id, raw_text, validate_remote=True, check_rate_limit=True):
+        return await orig_connect(application, user_id, chat_id, raw_text, validate_remote=False,
+                                  check_rate_limit=check_rate_limit)
+    bot.connect_user_key_raw = connect_no_remote  # offline: skip remote key validation, exercise the real handler path
+    try:
+        # ---- A. No server env key: owner can connect their own key in DM ----
+        tmp = tempfile.mkdtemp(prefix="tmownerbyo-")
+        db = os.path.join(tmp, "o.db")
+        st = Store(db)
+        owner_client = TrueMarketsClient(None)
+        owner_eng = Engine(owner_client, st.for_user(OWNER), dry_run_default=False)
+        app = bot.build_app("123456:OWNER-BYO-TEST", owner_eng, st)
+
+        eng_o = bot.get_user_engine(app, OWNER)
+        check("no env key: owner gets their own per-user engine (not the keyless server engine)",
+              eng_o is not owner_eng and not eng_o.client.has_key and bot.is_owner(st, OWNER))
+        check("no env key: owner engine shares the owner store view", eng_o.store.user_id == owner_eng.store.user_id
+              if hasattr(eng_o.store, "user_id") else True)
+
+        Sent.items = []
+        await bot.cmd_start(Upd(OWNER), ctx_for(app))
+        start_cbs = cbs(Sent.items[-1][1])
+        check("no env key: owner /start menu shows Connect API Key", "connect" in start_cbs, str(start_cbs))
+
+        c = ctx_for(app)
+        Sent.items = []
+        await bot.cmd_connect(Upd(OWNER), c)
+        check("no env key: owner /connect prompts for the key", c.user_data.get("awaiting_key") is True
+              and "Connect your True Markets API Key" in Sent.items[-1][0])
+
+        bundle, d_b64 = bundle_for("owner-byo-key-1")
+        Sent.items = []
+        await bot.on_key_message(Upd(OWNER, text=bundle), c)
+        texts = "\n".join(t for t, _ in Sent.items)
+        last_cbs = cbs(Sent.items[-1][1]) if Sent.items else []
+        eng_o = bot.get_user_engine(app, OWNER)
+        check("no env key: owner pasted key is accepted (no 'already uses server key' rejection)",
+              "already uses the server" not in texts and "API Key connected" in texts, texts[:160])
+        raw_row = sqlite3.connect(db).execute("SELECT encrypted_key FROM users WHERE user_id=?", (str(OWNER),)).fetchone()
+        check("no env key: owner key stored encrypted in SQLite",
+              raw_row is not None and d_b64 not in raw_row[0] and st.has_user_key(OWNER))
+        check("no env key: owner key is loaded into the owner's engine",
+              eng_o.client.has_key and eng_o.client.auth.key_id == "owner-byo-key-1")
+        check("no env key: owner stays in DRY-RUN until live confirmation", eng_o.is_dry
+              and "live:yes" in last_cbs and "live:no" in last_cbs, f"dry={eng_o.is_dry} cbs={last_cbs}")
+
+        Sent.items = []
+        await bot.cmd_start(Upd(OWNER), ctx_for(app))
+        menu_cbs = cbs(Sent.items[-1][1])
+        check("no env key: connected owner sees Disconnect Key (and no Connect)",
+              "disconnect" in menu_cbs and "connect" not in menu_cbs, str(menu_cbs))
+        check("owner keeps owner identity after connecting own key", bot.is_owner(st, OWNER))
+
+        # live confirmation via /mode live prompt then live:yes
+        eng_o.client.auth.access_token = lambda *a, **k: asyncio.sleep(0)  # type: ignore[method-assign]
+        Sent.items = []
+        await bot.cmd_mode(Upd(OWNER), ctx_for(app, ["live"]))
+        check("no env key: owner /mode live shows confirmation prompt",
+              "Confirm LIVE" in Sent.items[-1][0] and "live:yes" in cbs(Sent.items[-1][1]))
+        Sent.items = []
+        await bot.on_callback(Upd(OWNER, data="live:yes"), ctx_for(app))
+        check("no env key: owner live:yes enables LIVE mode and records live_confirmed",
+              not eng_o.is_dry and eng_o.store.get_setting("live_confirmed") == "1", Sent.items[-1][0][:80] if Sent.items else "")
+
+        # public non-owner still isolated from owner's key
+        eng_other = bot.get_user_engine(app, 555777)
+        check("other public user does not get the owner's BYO key", eng_other is not eng_o and not eng_other.client.has_key)
+
+        # ---- restart: key + loops restored on the owner's engine ----
+        eng_o.store.save_auto_loop("NVDAC", mode="live", usd_per_trade="5", delay_sec=30, strategy="maker",
+                                   chat_id=OWNER, active=1)
+        await owner_client.close()
+        await eng_o.client.close()
+        st.close()
+        st_r = Store(db)
+        owner_client_r = TrueMarketsClient(None)
+        owner_eng_r = Engine(owner_client_r, st_r.for_user(OWNER), dry_run_default=False)
+        app_r = bot.build_app("123456:OWNER-BYO-TEST", owner_eng_r, st_r)
+        eng_r = bot.get_user_engine(app_r, OWNER)
+        check("restart: owner BYO key restored and decrypted", eng_r.client.has_key
+              and eng_r.client.auth.key_id == "owner-byo-key-1")
+        check("restart: confirmed LIVE mode restored for owner", not eng_r.is_dry)
+        resumed_syms = []
+        async def fake_resume(self=eng_r):
+            rows = self.store.get_auto_loops(active_only=True)
+            resumed_syms.extend(r["symbol"] for r in rows)
+            return {"resumed": [{"symbol": r["symbol"], "strategy": r["strategy"]} for r in rows],
+                    "blocked_by_kill_switch": [], "held_alerts": []}
+        eng_r.resume_persisted_loops = fake_resume  # type: ignore[method-assign]
+        restored = await bot.restore_persisted_state(app_r)
+        check("restart: owner's persisted loops resume on the owner's BYO engine",
+              resumed_syms == ["NVDAC"] and len(restored[str(OWNER)]["resumed"]) == 1
+              and not owner_eng_r.jobs, f"{restored}")
+        await bot.graceful_shutdown(app_r)
+
+        # ---- disconnect ----
+        st_d = Store(db)
+        oc_d = TrueMarketsClient(None)
+        oe_d = Engine(oc_d, st_d.for_user(OWNER), dry_run_default=False)
+        app_d = bot.build_app("123456:OWNER-BYO-TEST", oe_d, st_d)
+        Sent.items = []
+        await bot.cmd_disconnect(Upd(OWNER), ctx_for(app_d))
+        eng_d = bot.get_user_engine(app_d, OWNER)
+        d_cbs = cbs(Sent.items[-1][1])
+        check("no env key: owner /disconnect wipes stored key and returns to DRY-RUN",
+              "Disconnected" in Sent.items[-1][0] and not st_d.has_user_key(OWNER) and not eng_d.client.has_key
+              and eng_d.is_dry and "connect" in d_cbs, f"{Sent.items[-1][0][:80]} cbs={d_cbs}")
+        check("owner still owner after /disconnect", bot.is_owner(st_d, OWNER))
+        await oc_d.close()
+        st_d.close()
+
+        # ---- B. Server env key configured: owner behavior unchanged ----
+        tmp2 = tempfile.mkdtemp(prefix="tmownerenv-")
+        st2 = Store(os.path.join(tmp2, "e.db"))
+        opriv = ec.generate_private_key(ec.SECP256R1())
+        oe2 = Engine(TrueMarketsClient(tmauth.TrueMarketsAuth("server-env-key", opriv)), st2.for_user(OWNER), dry_run_default=True)
+        app2 = bot.build_app("123456:OWNER-ENV-TEST", oe2, st2)
+        check("env key: owner still uses the server env engine", bot.get_user_engine(app2, OWNER) is oe2)
+        Sent.items = []
+        await bot.cmd_start(Upd(OWNER), ctx_for(app2))
+        e_cbs = cbs(Sent.items[-1][1])
+        check("env key: owner menu has no Connect/Disconnect buttons", "connect" not in e_cbs and "disconnect" not in e_cbs, str(e_cbs))
+        c2 = ctx_for(app2)
+        Sent.items = []
+        await bot.cmd_connect(Upd(OWNER), c2)
+        check("env key: owner /connect says server key already connected", "already connected from the server" in Sent.items[-1][0])
+        bundle2, _ = bundle_for("owner-pasted-ignored")
+        Sent.items = []
+        await bot.on_key_message(Upd(OWNER, text=bundle2), c2)
+        check("env key: owner pasted key is not stored (server key kept)",
+              "already uses the server" in Sent.items[-1][0] and not st2.has_user_key(OWNER)
+              and oe2.client.auth.key_id == "server-env-key")
+        Sent.items = []
+        await bot.cmd_disconnect(Upd(OWNER), ctx_for(app2))
+        check("env key: owner /disconnect explains key is from server environment",
+              "server environment" in Sent.items[-1][0] and oe2.client.has_key)
+        await oe2.client.close()
+        st2.close()
+    finally:
+        bot.connect_user_key_raw = orig_connect
+        for k, val in saved.items():
+            if val is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = val
+
+
 async def main() -> int:
     test_rules()
     client = TrueMarketsClient(None)
@@ -1044,6 +1257,7 @@ async def main() -> int:
     await test_maker_first_quoting()
     await test_persistence_and_shutdown()
     await test_key_and_live_hardening()
+    await test_owner_byo_key_connect()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     print(f"\n==== {passed}/{len(RESULTS)} checks passed ====")
     for n, ok, d in RESULTS:
