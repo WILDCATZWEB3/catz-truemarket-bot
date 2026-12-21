@@ -20,7 +20,7 @@ log = logging.getLogger("truemarket.engine")
 
 Notify = Callable[[str], Awaitable[None]]
 
-DEFAULT_LIMITS = {"max_order": D("50"), "max_vol": D("5000"), "max_loss": D("50")}
+DEFAULT_LIMITS = {"max_order": D("50"), "max_vol": D("30000"), "max_loss": D("50")}
 FINAL = {"complete", "canceled", "failed"}
 AUTO_STRATEGIES = ("maker", "taker")
 

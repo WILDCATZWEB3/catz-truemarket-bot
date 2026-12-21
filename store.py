@@ -60,6 +60,20 @@ CREATE TABLE IF NOT EXISTS users (
   connected_at REAL NOT NULL,
   updated_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS bot_users (
+  user_id TEXT PRIMARY KEY,
+  username TEXT,
+  first_name TEXT,
+  first_seen REAL NOT NULL,
+  last_seen REAL NOT NULL,
+  interaction_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS user_daily_activity (
+  user_id TEXT NOT NULL,
+  day TEXT NOT NULL,
+  interactions INTEGER NOT NULL DEFAULT 1,
+  PRIMARY KEY (user_id, day)
+);
 CREATE TABLE IF NOT EXISTS auto_loops (
   user_id TEXT NOT NULL,
   symbol TEXT NOT NULL,
@@ -243,6 +257,8 @@ class Store:
             self.conn.execute("ALTER TABLE orders ADD COLUMN maker_notional TEXT")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_user_mode ON orders(user_id, mode, created_at)")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_cycles_user_mode ON cycles(user_id, mode, id)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_activity_day ON user_daily_activity(day)")
+        self._backfill_user_activity()
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_auto_loops_active ON auto_loops(active, user_id)")
 
     def close(self) -> None:
@@ -481,6 +497,131 @@ class Store:
             return [dict(r) for r in self.conn.execute(
                 "SELECT * FROM cycles WHERE mode=? ORDER BY id DESC LIMIT ?", (mode, limit)).fetchall()]
 
+    # ---------------- admin analytics ----------------
+    def record_user_activity(self, user_id: int | str, username: str | None = None,
+                             first_name: str | None = None, ts: float | None = None) -> None:
+        """Record one interaction. Fast upsert; safe to call on every update."""
+        uid = str(user_id)
+        if not uid or uid in ("0", "None"):
+            return
+        now = float(ts if ts is not None else time.time())
+        day = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d")
+        uname = (username or "").strip().lstrip("@") or None
+        fname = (first_name or "").strip() or None
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO bot_users(user_id, username, first_name, first_seen, last_seen, interaction_count) "
+                "VALUES(?,?,?,?,?,1) ON CONFLICT(user_id) DO UPDATE SET "
+                "username=COALESCE(excluded.username, bot_users.username), "
+                "first_name=COALESCE(excluded.first_name, bot_users.first_name), "
+                "first_seen=MIN(bot_users.first_seen, excluded.first_seen), "
+                "last_seen=MAX(bot_users.last_seen, excluded.last_seen), "
+                "interaction_count=bot_users.interaction_count+1",
+                (uid, uname, fname, now, now))
+            self.conn.execute(
+                "INSERT INTO user_daily_activity(user_id, day, interactions) VALUES(?,?,1) "
+                "ON CONFLICT(user_id, day) DO UPDATE SET interactions=user_daily_activity.interactions+1",
+                (uid, day))
+            self.conn.commit()
+
+    def _backfill_user_activity(self) -> None:
+        """One-time idempotent backfill of historical users from keys, orders, cycles, loops and settings."""
+        if self.conn.execute("SELECT 1 FROM settings WHERE key='analytics_backfill_v1'").fetchone():
+            return
+        seen: dict[str, list[float]] = {}
+
+        def add(uid, ts) -> None:
+            uid = str(uid or "").strip()
+            if not uid or uid == "0" or not uid.isdigit():
+                return
+            try:
+                t = float(ts) if ts is not None else 0.0
+            except (TypeError, ValueError):
+                t = 0.0
+            seen.setdefault(uid, []).append(t)
+
+        for r in self.conn.execute("SELECT user_id, connected_at, updated_at FROM users"):
+            add(r["user_id"], r["connected_at"])
+            add(r["user_id"], r["updated_at"])
+        for r in self.conn.execute("SELECT user_id, created_at, updated_at FROM orders"):
+            add(r["user_id"], r["created_at"])
+            add(r["user_id"], r["updated_at"])
+        for r in self.conn.execute("SELECT user_id, created_at FROM cycles"):
+            add(r["user_id"], r["created_at"])
+        for r in self.conn.execute("SELECT user_id, updated_at FROM auto_loops"):
+            add(r["user_id"], r["updated_at"])
+        for r in self.conn.execute("SELECT key FROM settings WHERE key LIKE 'u:%'"):
+            parts = r["key"].split(":", 2)
+            if len(parts) == 3:
+                add(parts[1], None)
+        for uid, stamps in seen.items():
+            stamps = [t for t in stamps if t > 0]
+            first = min(stamps) if stamps else 0.0
+            last = max(stamps) if stamps else 0.0
+            self.conn.execute(
+                "INSERT INTO bot_users(user_id, first_seen, last_seen, interaction_count) VALUES(?,?,?,?) "
+                "ON CONFLICT(user_id) DO UPDATE SET first_seen=MIN(bot_users.first_seen, excluded.first_seen), "
+                "last_seen=MAX(bot_users.last_seen, excluded.last_seen)",
+                (uid, first, last, max(1, len(stamps))))
+            days: dict[str, int] = {}
+            for t in stamps:
+                d = datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d")
+                days[d] = days.get(d, 0) + 1
+            for d, n in days.items():
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO user_daily_activity(user_id, day, interactions) VALUES(?,?,?)",
+                    (uid, d, n))
+        self.conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES('analytics_backfill_v1', ?)",
+                          (str(time.time()),))
+
+    def user_analytics(self, now_ts: float | None = None) -> dict:
+        from datetime import timedelta
+        now = float(now_ts if now_ts is not None else time.time())
+        today_start = datetime.fromtimestamp(now, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        today = today_start.strftime("%Y-%m-%d")
+
+        def day_n(n: int) -> str:
+            return (today_start - timedelta(days=n)).strftime("%Y-%m-%d")
+
+        with self._lock:
+            c = self.conn
+
+            def one(sql: str, args: tuple = ()) -> int:
+                return int(c.execute(sql, args).fetchone()[0] or 0)
+
+            out: dict = {}
+            out["dau_today"] = one("SELECT COUNT(DISTINCT user_id) FROM user_daily_activity WHERE day=?", (today,))
+            out["dau_24h"] = one("SELECT COUNT(*) FROM bot_users WHERE last_seen>=? AND last_seen<=?",
+                                 (now - 86400, now))
+            out["wau_7d"] = one("SELECT COUNT(DISTINCT user_id) FROM user_daily_activity WHERE day>=? AND day<=?",
+                                (day_n(6), today))
+            out["mau_30d"] = one("SELECT COUNT(DISTINCT user_id) FROM user_daily_activity WHERE day>=? AND day<=?",
+                                 (day_n(29), today))
+            out["wau_rolling"] = one("SELECT COUNT(*) FROM bot_users WHERE last_seen>=?", (now - 7 * 86400,))
+            out["mau_rolling"] = one("SELECT COUNT(*) FROM bot_users WHERE last_seen>=?", (now - 30 * 86400,))
+            out["total_users"] = one("SELECT COUNT(*) FROM bot_users")
+            out["new_today"] = one("SELECT COUNT(*) FROM bot_users WHERE first_seen>=? AND first_seen<=?",
+                                   (today_start.timestamp(), now))
+            out["new_7d"] = one("SELECT COUNT(*) FROM bot_users WHERE first_seen>=? AND first_seen<=?",
+                                (now - 7 * 86400, now))
+            out["new_30d"] = one("SELECT COUNT(*) FROM bot_users WHERE first_seen>=? AND first_seen<=?",
+                                 (now - 30 * 86400, now))
+            out["connected_keys"] = one("SELECT COUNT(*) FROM users")
+            out["live_confirmed_users"] = one(
+                "SELECT COUNT(*) FROM settings WHERE key LIKE 'u:%:live_confirmed' AND value='1'")
+            out["active_loops"] = one("SELECT COUNT(*) FROM auto_loops WHERE active=1")
+            breakdown = []
+            for n in range(6, -1, -1):
+                d = day_n(n)
+                row = c.execute("SELECT COUNT(DISTINCT user_id), COALESCE(SUM(interactions),0) "
+                                "FROM user_daily_activity WHERE day=?", (d,)).fetchone()
+                breakdown.append({"day": d, "unique_users": int(row[0] or 0), "interactions": int(row[1] or 0)})
+            out["daily_breakdown"] = breakdown
+            out["recent_users"] = [dict(r) for r in c.execute(
+                "SELECT user_id, username, first_name, first_seen, last_seen, interaction_count FROM bot_users "
+                "ORDER BY last_seen DESC LIMIT 10").fetchall()]
+            out["now"] = now
+            return out
 
 class UserStore:
     """Strictly isolated per-user view over a shared Store."""

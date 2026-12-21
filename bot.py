@@ -14,6 +14,7 @@ import os
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from datetime import datetime, timezone
 from decimal import Decimal
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -152,12 +153,33 @@ def is_authorized(store: Store, user_id: int) -> bool:
     return user_id == int(first)
 
 
+_TRACKED_UPDATES: dict[int, None] = {}  # recent Telegram update_ids
+
+
 async def guard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     store: Store = context.application.bot_data["store"]
     user = update.effective_user
     chat = update.effective_chat
     if not user or not chat:
         return False
+    allowed = _guard_allowed(store, user, chat)
+    upd_id = getattr(update, "update_id", None)
+    # Commands pass guard twice (handler + group-1 remember_chat); count each Telegram update once.
+    fresh = upd_id is None or upd_id not in _TRACKED_UPDATES
+    if allowed and fresh:
+        if upd_id is not None:
+            _TRACKED_UPDATES[upd_id] = None
+            if len(_TRACKED_UPDATES) > 2000:
+                for k in list(_TRACKED_UPDATES)[:1000]:
+                    _TRACKED_UPDATES.pop(k, None)
+        try:
+            store.record_user_activity(user.id, getattr(user, "username", None), getattr(user, "first_name", None))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("activity tracking failed: %s", type(exc).__name__)
+    return allowed
+
+
+def _guard_allowed(store: Store, user, chat) -> bool:
     if is_public_mode():
         # Private DM only so users never accidentally paste API keys or trade in a group chat.
         chat_type = getattr(chat, "type", "private")
@@ -171,7 +193,7 @@ async def guard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
 
 
 # ---------------- keyboards ----------------
-def main_menu(engine: Engine | None = None, owner: bool = True) -> InlineKeyboardMarkup:
+def main_menu(engine: Engine | None = None, owner: bool = True, admin: bool | None = None) -> InlineKeyboardMarkup:
     rows = []
     if engine is not None and not engine.client.has_key:
         rows.append([InlineKeyboardButton("🔑 Connect API Key", callback_data="connect")])
@@ -191,6 +213,10 @@ def main_menu(engine: Engine | None = None, owner: bool = True) -> InlineKeyboar
     ])
     if engine is not None and engine.client.has_key and not owner:
         rows.append([InlineKeyboardButton("🔌 Disconnect Key", callback_data="disconnect")])
+    # Admin-only analytics. `owner` historically means "uses the server key"; callers pass `admin`
+    # explicitly from is_owner(), and the default falls back to `owner` for direct calls.
+    if admin if admin is not None else owner:
+        rows.append([InlineKeyboardButton("📈 Analytics", callback_data="analytics:overview")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -779,7 +805,9 @@ def menu_uses_server_key(context, engine: Engine) -> bool:
 
 def menu_for(context, update: Update, engine: Engine | None = None) -> InlineKeyboardMarkup:
     eng = engine or E(context, update)
-    return main_menu(eng, owner=menu_uses_server_key(context, eng))
+    uid = update.effective_user.id if update is not None and update.effective_user else None
+    admin = uid is not None and is_owner(context.application.bot_data["store"], uid)
+    return main_menu(eng, owner=menu_uses_server_key(context, eng), admin=admin)
 
 
 async def reply(update: Update, text: str, kb=None):
@@ -804,13 +832,14 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_public_mode() and not allowed_ids_from_env() and not store.get_setting("owner_id"):
         extra = (f"\n\nYour Telegram user ID is <code>{uid}</code>. "
                  "Tap 🔒 Lock to restrict this bot to you, or set ALLOWED_TELEGRAM_USER_IDS.")
-        kb = list(main_menu(engine, owner=menu_uses_server_key(context, engine)).inline_keyboard) + [[InlineKeyboardButton("🔒 Lock bot to me", callback_data="lock")]]
+        kb = list(main_menu(engine, owner=menu_uses_server_key(context, engine), admin=is_owner(store, uid)).inline_keyboard) + [[InlineKeyboardButton("🔒 Lock bot to me", callback_data="lock")]]
         await reply(update, HELP + f"\nMode: {mode_tag(engine)}" + extra, InlineKeyboardMarkup(kb))
         return
     extra = ""
     if not engine.client.has_key:
         extra = "\n\n🔑 <b>Not connected yet.</b> Tap <b>🔑 Connect API Key</b> below to link your own True Markets account, or try Dry Run right away."
-    await reply(update, HELP + f"\nMode: {mode_tag(engine)}" + extra, main_menu(engine, owner=owner))
+    await reply(update, HELP + f"\nMode: {mode_tag(engine)}" + extra,
+                main_menu(engine, owner=owner, admin=is_owner(store, uid)))
 
 
 async def cmd_markets(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1299,6 +1328,117 @@ async def on_key_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode=ParseMode.HTML)
 
 
+# ---------------- admin analytics ----------------
+ANALYTICS_VIEWS = ("overview", "daily", "weekly", "monthly")
+
+
+def _ago(ts: float, now: float) -> str:
+    if not ts:
+        return "unknown"
+    sec = max(0.0, now - float(ts))
+    if sec < 60:
+        return "just now"
+    if sec < 3600:
+        return f"{int(sec // 60)}m ago"
+    if sec < 86400:
+        return f"{int(sec // 3600)}h ago"
+    return f"{int(sec // 86400)}d ago"
+
+
+def _user_label(u: dict) -> str:
+    if u.get("username"):
+        return "@" + esc(u["username"])
+    uid = str(u.get("user_id") or "")
+    masked = ("…" + uid[-4:]) if len(uid) > 4 else uid
+    name = esc(u.get("first_name") or "")
+    return (name + " · " if name else "") + f"ID {masked}"
+
+
+def analytics_text(store: Store, view: str = "overview") -> str:
+    a = store.user_analytics()
+    now = a["now"]
+    stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    lines = [f"📈 <b>User Analytics</b> · <i>admin only</i>", f"<i>{stamp}</i>", ""]
+    if view == "daily":
+        lines += [
+            "<b>Daily active users</b>",
+            f"• Today (UTC day): <b>{a['dau_today']}</b>",
+            f"• Last 24 hours: <b>{a['dau_24h']}</b>",
+            f"• New today: <b>{a['new_today']}</b>",
+            "",
+            "<b>Last 7 UTC days</b>",
+            "<pre>Day         Users  Taps",
+        ]
+        for d in a["daily_breakdown"]:
+            lines.append(f"{d['day']}  {d['unique_users']:>5}  {d['interactions']:>4}")
+        lines.append("</pre>")
+    elif view == "weekly":
+        wk = a["daily_breakdown"]
+        lines += [
+            "<b>Weekly active users</b>",
+            f"• Last 7 UTC days: <b>{a['wau_7d']}</b>",
+            f"• Rolling last 7 days: <b>{a['wau_rolling']}</b>",
+            f"• New in last 7 days: <b>{a['new_7d']}</b>",
+            f"• Interactions this week: <b>{sum(d['interactions'] for d in wk)}</b>",
+            f"• Avg daily users (7d): <b>{(sum(d['unique_users'] for d in wk) / 7):.1f}</b>",
+            f"• Peak day: <b>{max(wk, key=lambda d: d['unique_users'])['day']}</b> "
+            f"({max(d['unique_users'] for d in wk)} users)",
+        ]
+    elif view == "monthly":
+        lines += [
+            "<b>Monthly active users</b>",
+            f"• Last 30 UTC days: <b>{a['mau_30d']}</b>",
+            f"• Rolling last 30 days: <b>{a['mau_rolling']}</b>",
+            f"• New in last 30 days: <b>{a['new_30d']}</b>",
+            f"• Total users ever: <b>{a['total_users']}</b>",
+            f"• Stickiness (DAU / MAU): <b>{(100.0 * a['dau_today'] / a['mau_30d']) if a['mau_30d'] else 0:.0f}%</b>",
+        ]
+    else:
+        lines += [
+            f"👥 <b>Daily active (today, UTC):</b> {a['dau_today']}",
+            f"🕒 <b>Active last 24h:</b> {a['dau_24h']}",
+            f"📅 <b>Weekly active (7d):</b> {a['wau_7d']}",
+            f"🗓 <b>Monthly active (30d):</b> {a['mau_30d']}",
+            f"🌍 <b>Total users:</b> {a['total_users']}",
+            "",
+            f"🆕 New: today <b>{a['new_today']}</b> · 7d <b>{a['new_7d']}</b> · 30d <b>{a['new_30d']}</b>",
+            f"🔑 Connected API keys: <b>{a['connected_keys']}</b>",
+            f"🔴 Live-confirmed users: <b>{a['live_confirmed_users']}</b>",
+            f"🤖 Active auto loops: <b>{a['active_loops']}</b>",
+        ]
+        if a["recent_users"]:
+            lines += ["", "<b>Recently active</b>"]
+            for u in a["recent_users"]:
+                lines.append(f"• {_user_label(u)} · {_ago(u['last_seen'], now)} · {u['interaction_count']} taps")
+    return "\n".join(lines)
+
+
+def analytics_keyboard(view: str = "overview") -> InlineKeyboardMarkup:
+    def b(label: str, v: str) -> InlineKeyboardButton:
+        return InlineKeyboardButton(("• " + label) if v == view else label, callback_data=f"analytics:{v}")
+    return InlineKeyboardMarkup([
+        [b("Overview", "overview"), b("Daily", "daily")],
+        [b("Weekly", "weekly"), b("Monthly", "monthly")],
+        [InlineKeyboardButton("🔄 Refresh", callback_data="analytics:refresh"),
+         InlineKeyboardButton("🏠 Menu", callback_data="menu")],
+    ])
+
+
+async def cmd_analytics(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await guard(update, context):
+        return
+    store: Store = context.application.bot_data["store"]
+    if not is_owner(store, update.effective_user.id):
+        await reply(update, "⛔ Admin only.")
+        return
+    args = list(context.args or [])
+    view = args[0].lower() if args else "overview"
+    if view not in ANALYTICS_VIEWS:
+        await reply(update, "Usage: /analytics [daily|weekly|monthly]", analytics_keyboard("overview"))
+        return
+    await reply(update, analytics_text(store, view), analytics_keyboard(view))
+
+
 # ---------------- callbacks ----------------
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -1396,6 +1536,14 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except Exception as exc:  # noqa: BLE001
                 log.exception("pnl card failed")
                 await reply(update, f"❌ Could not render the P&amp;L card ({esc(type(exc).__name__)}).")
+        elif data == "analytics" or data.startswith("analytics:"):
+            if not is_owner(store, update.effective_user.id):
+                await reply(update, "⛔ Admin only.")
+                return
+            view = data.split(":", 1)[1] if ":" in data else "overview"
+            if view not in ANALYTICS_VIEWS:
+                view = "overview"  # refresh and anything unknown show the overview
+            await reply(update, analytics_text(store, view), analytics_keyboard(view))
         elif data == "limits":
             await reply(update, limits_text(engine), menu)
         elif data == "autostatus":
@@ -1500,6 +1648,7 @@ COMMANDS = {
     "mode": cmd_mode, "limits": cmd_limits, "setlimit": cmd_setlimit,
     "connect": cmd_connect, "disconnect": cmd_disconnect,
     "pnlcard": cmd_pnlcard,
+    "analytics": cmd_analytics,
 }
 
 

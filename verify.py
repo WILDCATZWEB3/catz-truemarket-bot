@@ -248,7 +248,7 @@ async def test_dry_run(client: TrueMarketsClient) -> None:
         check("max daily volume cap blocks order", False)
     except TradeError as exc:
         check("max daily volume cap blocks order", "volume cap" in str(exc), str(exc))
-    engine.set_limit("max_vol", D("5000"))
+    engine.set_limit("max_vol", D("30000"))
 
     notes.clear()
     job = await engine.auto_start(sym, D("10"), delay_sec=2, max_cycles=2, strategy="taker")
@@ -1443,6 +1443,217 @@ async def test_stats_dashboard_and_pnl_card():
     st.close()
 
 
+async def test_volume_cap_30k_and_admin_analytics():
+    print("\n== 12. $30,000 daily volume cap and admin-only user analytics ==")
+    import time as _time
+    from datetime import datetime, timezone, timedelta
+    import bot
+    from engine import Engine, TradeError, DEFAULT_LIMITS
+    from tmclient import TrueMarketsClient
+
+    check("default daily volume cap is $30,000", DEFAULT_LIMITS["max_vol"] == D("30000"), str(DEFAULT_LIMITS))
+    tmp = tempfile.mkdtemp(prefix="tmanalytics-")
+    st = Store(os.path.join(tmp, "a.db"))
+    U = st.for_user(5005)
+    eng = Engine(TrueMarketsClient(None), U, dry_run_default=True)
+    eng.mode = "dry"
+    eng.set_limit("max_order", D("100000"))  # isolate the daily volume cap from the $50 per-order cap
+    check("engine default daily volume cap is $30,000", eng.limits()["max_vol"] == D("30000"), str(eng.limits()))
+
+    async def safety_ok(notional):
+        try:
+            await eng.check_safety(D(notional), "NVDA", "manual")
+            return True
+        except TradeError as exc:
+            return "volume cap" not in str(exc)
+
+    check("$29,999 order allowed with $0 traded today", await safety_ok("29999"))
+    check("$30,000 order allowed (exactly at the cap)", await safety_ok("30000"))
+    check("$30,000.01 order blocked by the $30,000 cap", not await safety_ok("30000.01"))
+    U.insert_order(id="v1", mode="dry", symbol="NVDA", side="buy", type="limit", price="100", qty="250",
+                   filled_qty="250", avg_price="100", status="complete", liquidity="taker", fee="0", source="manual")
+    check("after $25,000 traded: $4,999 more allowed", await safety_ok("4999"))
+    check("after $25,000 traded: $5,000 more allowed (exactly $30,000)", await safety_ok("5000"))
+    check("after $25,000 traded: $5,000.01 more blocked", not await safety_ok("5000.01"))
+    msg = ""
+    try:
+        await eng.check_safety(D("6000"), "NVDA", "manual")
+    except TradeError as exc:
+        msg = str(exc)
+    check("cap error message shows the $30,000 limit", "$30,000" in msg, msg)
+
+    # ---- activity recording + analytics math ----
+    st2 = Store(os.path.join(tmp, "b.db"))
+    now = 1797725697.0  # 2026-12-20 UTC
+    day = 86400.0
+    from store import utc_day_start
+    t0 = utc_day_start(now)
+    st2.record_user_activity(1, "alice", "Alice", ts=t0 + 100)
+    st2.record_user_activity(1, "alice", "Alice", ts=t0 + 200)
+    st2.record_user_activity(2, None, "Bob", ts=now - 20 * 3600)  # yesterday, within 24h
+    st2.record_user_activity(3, "carol", None, ts=t0 - 3 * day)
+    st2.record_user_activity(4, "dave", None, ts=t0 - 20 * day)
+    st2.record_user_activity(5, "erin", None, ts=t0 - 60 * day)
+    a = st2.user_analytics(now_ts=now)
+    check("analytics DAU today counts unique users active today", a["dau_today"] == 1, str(a))
+    check("analytics DAU 24h counts rolling last 24 hours", a["dau_24h"] == 2, str(a["dau_24h"]))
+    check("analytics WAU 7d", a["wau_7d"] == 3, str(a["wau_7d"]))
+    check("analytics MAU 30d", a["mau_30d"] == 4, str(a["mau_30d"]))
+    check("analytics total users", a["total_users"] == 5, str(a["total_users"]))
+    check("analytics new users today / 7d / 30d",
+          a["new_today"] == 1 and a["new_7d"] == 3 and a["new_30d"] == 4,
+          f"{a['new_today']} {a['new_7d']} {a['new_30d']}")
+    bd = a["daily_breakdown"]
+    today_row = bd[-1]
+    check("daily breakdown lists last 7 UTC days ending today",
+          len(bd) == 7 and today_row["day"] == datetime.fromtimestamp(t0, timezone.utc).strftime("%Y-%m-%d"), str(bd))
+    check("daily breakdown counts unique users and interactions",
+          today_row["unique_users"] == 1 and today_row["interactions"] == 2, str(today_row))
+    check("recent users sorted by last active", [u["user_id"] for u in a["recent_users"]][:2] == ["1", "2"],
+          str([u["user_id"] for u in a["recent_users"]]))
+    st2.record_user_activity(1, None, None, ts=t0 + 50)
+    row = st2.conn.execute("SELECT first_seen, interaction_count, username FROM bot_users WHERE user_id='1'").fetchone()
+    check("repeat activity keeps earliest first_seen, increments count, keeps username",
+          row["first_seen"] == t0 + 50 and row["interaction_count"] == 3 and row["username"] == "alice", dict(row))
+
+    # ---- backfill from history is idempotent ----
+    path3 = os.path.join(tmp, "c.db")
+    st3 = Store(path3)
+    H = st3.for_user(777)
+    H.insert_order(id="h1", mode="live", symbol="NVDA", side="buy", type="limit", price="10", qty="1",
+                   filled_qty="1", avg_price="10", status="complete", liquidity="taker", fee="0", source="manual")
+    st3.for_user(888).set_setting("notify_chat_id", "888")
+    st3.conn.execute("DELETE FROM settings WHERE key='analytics_backfill_v1'")
+    st3.conn.execute("DELETE FROM bot_users")
+    st3.conn.execute("DELETE FROM user_daily_activity")
+    st3.conn.commit()
+    st3.close()
+    st3 = Store(path3)
+    ids = sorted(r["user_id"] for r in st3.conn.execute("SELECT user_id FROM bot_users"))
+    check("backfill counts historical users from orders and settings", ids == ["777", "888"], str(ids))
+    st3.conn.execute("DELETE FROM settings WHERE key='analytics_backfill_v1'")
+    st3.conn.commit()
+    before = st3.conn.execute("SELECT SUM(interactions) FROM user_daily_activity").fetchone()[0]
+    st3._backfill_user_activity()
+    after = st3.conn.execute("SELECT SUM(interactions) FROM user_daily_activity").fetchone()[0]
+    check("backfill rerun does not duplicate daily activity", before == after, f"{before} {after}")
+
+    # ---- bot handlers: admin only ----
+    class Sent:
+        items: list = []
+
+    class Msg:
+        async def reply_text(self, text, reply_markup=None, parse_mode=None):
+            Sent.items.append((text, reply_markup))
+
+    class Chat:
+        type = "private"
+
+        def __init__(self, cid):
+            self.id = cid
+
+    class Q:
+        def __init__(self, data):
+            self.data = data
+
+        async def answer(self, *a, **k):
+            return None
+
+        async def edit_message_text(self, text, reply_markup=None, parse_mode=None):
+            Sent.items.append((text, reply_markup))
+
+    class Upd:
+        def __init__(self, uid, data=None, username=None):
+            self.callback_query = Q(data) if data else None
+            self.effective_message = Msg()
+            self.effective_user = type("Usr", (), {"id": uid, "username": username, "first_name": None})()
+            self.effective_chat = Chat(uid)
+
+    def ctx_for(app, args=None):
+        return type("Ctx", (), {"args": args or [], "application": app, "user_data": {}})()
+
+    def cbs(kb):
+        return [b.callback_data for row in kb.inline_keyboard for b in row] if kb is not None else []
+
+    saved = {k: os.environ.get(k) for k in ("OWNER_TELEGRAM_USER_ID", "PUBLIC_MODE")}
+    os.environ["OWNER_TELEGRAM_USER_ID"] = "8739180241"
+    os.environ["PUBLIC_MODE"] = "true"
+    try:
+        st4 = Store(os.path.join(tmp, "d.db"))
+        eng4 = Engine(TrueMarketsClient(None), st4.for_user(8739180241), dry_run_default=True)
+        app = bot.build_app("123456:ANALYTICS-TEST", eng4, st4)
+        check("/analytics command registered", "analytics" in bot.COMMANDS)
+        admin_cbs = cbs(bot.main_menu(owner=True))
+        user_cbs = cbs(bot.main_menu(owner=False))
+        check("📈 Analytics button present in main_menu(owner=True)", "analytics:overview" in admin_cbs, str(admin_cbs))
+        check("📈 Analytics button absent in main_menu(owner=False)", "analytics:overview" not in user_cbs, str(user_cbs))
+        check("📈 Analytics button hidden when admin=False even if owner=True",
+              "analytics:overview" not in cbs(bot.main_menu(owner=True, admin=False)))
+        check("📈 Analytics button shown when admin=True even if owner=False",
+              "analytics:overview" in cbs(bot.main_menu(owner=False, admin=True)))
+
+        for args in ([], ["daily"], ["weekly"], ["monthly"]):
+            Sent.items = []
+            await bot.cmd_analytics(Upd(8739180241), ctx_for(app, args))
+            text, kb = Sent.items[-1]
+            check(f"/analytics {' '.join(args)} works for admin",
+                  "User Analytics" in text and "Admin only" not in text
+                  and {"analytics:daily", "analytics:weekly", "analytics:monthly", "analytics:refresh", "menu"} <= set(cbs(kb)),
+                  text[:120])
+        for view in ("overview", "daily", "weekly", "monthly", "refresh"):
+            Sent.items = []
+            await bot.on_callback(Upd(8739180241, f"analytics:{view}"), ctx_for(app))
+            check(f"analytics:{view} callback works for admin", "User Analytics" in Sent.items[-1][0], Sent.items[-1][0][:80])
+
+        leak_words = ("User Analytics", "Total users", "Daily active", "Weekly active", "Monthly active")
+        for args in ([], ["daily"], ["weekly"], ["monthly"]):
+            Sent.items = []
+            await bot.cmd_analytics(Upd(6528543893), ctx_for(app, args))
+            text = Sent.items[-1][0]
+            check(f"/analytics {' '.join(args)} rejected for non-admin",
+                  text == "⛔ Admin only." and not any(w in text for w in leak_words), text[:120])
+        for view in ("overview", "daily", "weekly", "monthly", "refresh"):
+            Sent.items = []
+            await bot.on_callback(Upd(6528543893, f"analytics:{view}"), ctx_for(app))
+            text = Sent.items[-1][0]
+            check(f"analytics:{view} callback rejected for non-admin",
+                  text == "⛔ Admin only." and not any(w in text for w in leak_words), text[:120])
+
+        # activity tracking via guard, once per update
+        n0 = st4.conn.execute("SELECT COALESCE(SUM(interaction_count),0) FROM bot_users WHERE user_id='6528543893'").fetchone()[0]
+        u = Upd(6528543893, username="someone")
+        u.update_id = 990001  # same Telegram update seen by handler + remember_chat
+        await bot.guard(u, ctx_for(app))
+        await bot.guard(u, ctx_for(app))
+        u2 = Upd(6528543893, username="someone")
+        u2.update_id = 990002
+        await bot.guard(u2, ctx_for(app))
+        row = st4.conn.execute("SELECT interaction_count, username FROM bot_users WHERE user_id='6528543893'").fetchone()
+        check("guard records user activity once per update with username (2 updates = +2)",
+              row is not None and row["interaction_count"] - n0 == 2 and row["username"] == "someone",
+              str(dict(row) if row else None))
+        Sent.items = []
+        await bot.cmd_start(Upd(6528543893), ctx_for(app))
+        check("regular user's /start menu has no Analytics button",
+              Sent.items and "analytics:overview" not in cbs(Sent.items[-1][1]), str(cbs(Sent.items[-1][1]) if Sent.items else None))
+        Sent.items = []
+        await bot.cmd_start(Upd(8739180241), ctx_for(app))
+        check("admin's /start menu has Analytics button",
+              Sent.items and "analytics:overview" in cbs(Sent.items[-1][1]), str(cbs(Sent.items[-1][1]) if Sent.items else None))
+        txt = bot.analytics_text(st4, "overview")
+        check("analytics overview renders DAU/WAU/MAU labels",
+              "Daily active" in txt and "Weekly active" in txt and "Monthly active" in txt)
+        st4.close()
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    st.close()
+    st2.close()
+    st3.close()
+
 async def main() -> int:
     test_rules()
     client = TrueMarketsClient(None)
@@ -1459,6 +1670,7 @@ async def main() -> int:
     await test_key_and_live_hardening()
     await test_owner_byo_key_connect()
     await test_stats_dashboard_and_pnl_card()
+    await test_volume_cap_30k_and_admin_analytics()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     print(f"\n==== {passed}/{len(RESULTS)} checks passed ====")
     for n, ok, d in RESULTS:
