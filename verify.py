@@ -3710,6 +3710,67 @@ async def test_settings_hub_and_custom_buttons() -> None:
                 pass
 
 
+def test_health_server() -> None:
+    print("\n== 19. Render /health HTTP server ==")
+    import urllib.request
+    import urllib.error
+    import bot as bot_mod
+
+    tmp_db = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp_db.close()
+    try:
+        st = Store(tmp_db.name)
+        client = TrueMarketsClient(None)
+        eng = Engine(client, st, dry_run_default=True)
+
+        old_port = os.environ.pop("PORT", None)
+        try:
+            srv_none = bot_mod.start_health_server(eng)
+            check("start_health_server returns None when PORT is unset", srv_none is None)
+        finally:
+            if old_port is not None:
+                os.environ["PORT"] = old_port
+
+        srv = bot_mod.start_health_server(eng, port=0)
+        check("start_health_server starts when port is provided", srv is not None)
+        assert srv is not None
+        try:
+            port = srv.server_address[1]
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+                check("GET /health returns 200 with status=ok and bot=truemarketorderbot",
+                      resp.status == 200 and body.get("status") == "ok"
+                      and body.get("bot") == "truemarketorderbot" and body.get("ok") is True,
+                      str(body))
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
+                body_root = json.loads(resp.read().decode("utf-8"))
+                check("GET / returns 200 with status=ok",
+                      resp.status == 200 and body_root.get("status") == "ok",
+                      str(body_root))
+
+            head_req = urllib.request.Request(f"http://127.0.0.1:{port}/health", method="HEAD")
+            with urllib.request.urlopen(head_req, timeout=5) as resp:
+                check("HEAD /health returns 200", resp.status == 200)
+
+            got_404 = False
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/does-not-exist", timeout=5)
+            except urllib.error.HTTPError as exc:
+                got_404 = exc.code == 404
+            check("GET unknown path returns 404", got_404)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        st.close()
+    finally:
+        for ext in ("", "-wal", "-shm"):
+            try:
+                os.unlink(tmp_db.name + ext)
+            except FileNotFoundError:
+                pass
+
+
 async def main() -> int:
     test_rules()
     client = TrueMarketsClient(None)
@@ -3734,6 +3795,7 @@ async def main() -> int:
     await test_leaderboard_rotation_alerts_presets()
     await test_markets_skew_execution_export()
     await test_settings_hub_and_custom_buttons()
+    test_health_server()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     print(f"\n==== {passed}/{len(RESULTS)} checks passed ====")
     for n, ok, d in RESULTS:

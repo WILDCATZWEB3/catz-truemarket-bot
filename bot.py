@@ -4082,14 +4082,33 @@ def start_health_server(engine: Engine, port: int | None = None) -> ThreadingHTT
     bind_port = int(raw_port)
 
     class HealthHandler(BaseHTTPRequestHandler):
+        def _payload(self) -> bytes:
+            return json.dumps({
+                "status": "ok",
+                "bot": "truemarketorderbot",
+                "ok": True,
+                "mode": engine.mode,
+            }).encode("utf-8")
+
         def do_GET(self):
             if self.path.split("?", 1)[0] in ("/", "/health"):
-                body = json.dumps({"ok": True, "mode": engine.mode}).encode("utf-8")
+                body = self._payload()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_HEAD(self):
+            if self.path.split("?", 1)[0] in ("/", "/health"):
+                body = self._payload()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
             else:
                 self.send_response(404)
                 self.end_headers()
