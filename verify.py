@@ -2531,7 +2531,7 @@ async def test_withdraw_feature() -> None:
         {"id": "usdc-sol", "symbol": "USDC", "venue": "defi", "chain": "solana", "decimals": 6, "networks": []},
         {"id": "usdc-base", "symbol": "USDC", "venue": "defi", "chain": "base", "decimals": 6, "networks": []},
         {"id": "usdg-rh", "symbol": "USDG", "venue": "defi", "chain": "robinhood", "decimals": 6, "networks": []},
-        {"id": "eth-cefi", "symbol": "ETH", "venue": "cefi", "chain": None, "decimals": 8,
+        {"id": "eth-cefi", "symbol": "TSLAC", "venue": "cefi", "chain": None, "decimals": 8,
          "networks": [{"network": "ethereum", "compatible_networks": ["arbitrum"]}]},
         {"id": "usdc-cefi", "symbol": "USDC", "venue": "cefi", "chain": None, "decimals": 6, "networks": []},
         {"id": "hc", "symbol": "USDC", "venue": "defi", "chain": "hypercore-spot", "decimals": 8, "networks": []},
@@ -2540,7 +2540,7 @@ async def test_withdraw_feature() -> None:
         {"asset_id": "usdc-sol", "symbol": "USDC", "venue": "defi", "chain": "solana", "available": "7.6", "total": "7.6"},
         {"asset_id": "usdc-base", "symbol": "USDC", "venue": "defi", "chain": "base", "available": "3", "total": "3"},
         {"asset_id": "usdg-rh", "symbol": "USDG", "venue": "defi", "chain": "robinhood", "available": "0", "total": "0"},
-        {"asset_id": "eth-cefi", "symbol": "ETH", "venue": "cefi", "chain": None, "available": "0.5", "total": "0.5"},
+        {"asset_id": "eth-cefi", "symbol": "TSLAC", "venue": "cefi", "chain": None, "available": "0.5", "total": "0.5"},
         {"asset_id": "usdc-cefi", "symbol": "USDC", "venue": "cefi", "chain": None, "available": "20", "total": "20"},
         {"asset_id": "hc", "symbol": "USDC", "venue": "defi", "chain": "hypercore-spot", "available": "4", "total": "4"},
         {"symbol": "USDC", "venue": "defi", "chain": "solana", "available": "1", "total": "1"},
@@ -2841,6 +2841,291 @@ async def test_withdraw_feature() -> None:
             else:
                 os.environ[k] = v
 
+
+
+async def test_leaderboard_rotation_alerts_presets():
+    print("\n== 16. Public /leaderboard, Multi-Pair Auto-Rotation, Daily Recap & Loop Alerts, Strategy Presets ==")
+    import bot as bot_mod
+    import sqlite3 as _sqlite3
+    from datetime import datetime as _dt, timezone as _tz
+    from types import SimpleNamespace as _NS
+
+    # --- A. Safe SQLite migration on legacy DB without new table/columns ---
+    tmp_mig = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp_mig.close()
+    try:
+        conn = _sqlite3.connect(tmp_mig.name)
+        conn.executescript("""
+        CREATE TABLE orders (
+          id TEXT PRIMARY KEY, user_id TEXT NOT NULL DEFAULT '0', mode TEXT NOT NULL,
+          symbol TEXT NOT NULL, side TEXT NOT NULL, type TEXT NOT NULL, price TEXT,
+          qty TEXT NOT NULL, filled_qty TEXT NOT NULL DEFAULT '0', avg_price TEXT,
+          fee TEXT NOT NULL DEFAULT '0', status TEXT NOT NULL, liquidity TEXT,
+          source TEXT NOT NULL DEFAULT 'manual', realized_pnl TEXT, points TEXT,
+          note TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL
+        );
+        CREATE TABLE cycles (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL DEFAULT '0',
+          mode TEXT NOT NULL, symbol TEXT NOT NULL, buy_order_id TEXT, sell_order_id TEXT,
+          qty TEXT, buy_price TEXT, sell_price TEXT, pnl TEXT, points TEXT,
+          status TEXT NOT NULL, created_at REAL NOT NULL
+        );
+        CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE users (user_id TEXT PRIMARY KEY, key_id TEXT NOT NULL, encrypted_key TEXT NOT NULL, connected_at REAL NOT NULL, updated_at REAL NOT NULL);
+        CREATE TABLE bot_users (user_id TEXT PRIMARY KEY, username TEXT, first_name TEXT, first_seen REAL NOT NULL, last_seen REAL NOT NULL, interaction_count INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE user_daily_activity (user_id TEXT NOT NULL, day TEXT NOT NULL, interactions INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (user_id, day));
+        CREATE TABLE auto_loops (
+          user_id TEXT NOT NULL, symbol TEXT NOT NULL, mode TEXT NOT NULL,
+          usd_per_trade TEXT NOT NULL, delay_sec REAL NOT NULL, max_cycles INTEGER NOT NULL DEFAULT 0,
+          cycles_done INTEGER NOT NULL DEFAULT 0, strategy TEXT NOT NULL DEFAULT 'maker',
+          position_qty TEXT NOT NULL DEFAULT '0', buy_price TEXT, chat_id TEXT,
+          active INTEGER NOT NULL DEFAULT 1, updated_at REAL NOT NULL, PRIMARY KEY (user_id, symbol)
+        );
+        INSERT INTO auto_loops VALUES ('999','NVDAC','dry','10','60',0,2,'maker','0',NULL,'999',1,1700000000);
+        """)
+        conn.commit()
+        conn.close()
+        mig_store = Store(tmp_mig.name)
+        loop_cols = {r["name"] for r in mig_store.conn.execute("PRAGMA table_info(auto_loops)").fetchall()}
+        has_prefs_tbl = bool(mig_store.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='user_preferences'").fetchone())
+        existing_loops = mig_store.list_auto_loops(user_id="999")
+        check("SQLite migration adds user_preferences & auto_loops rotation cols without data loss",
+              has_prefs_tbl and "rotate_top_n" in loop_cols and "current_symbol" in loop_cols
+              and len(existing_loops) == 1 and existing_loops[0]["symbol"] == "NVDAC")
+        mig_store.close()
+    finally:
+        for ext in ("", "-wal", "-shm"):
+            try:
+                os.unlink(tmp_mig.name + ext)
+            except FileNotFoundError:
+                pass
+
+    # --- Setup shared test store & fake app ---
+    tmp_db = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp_db.close()
+    saved_env = {k: os.environ.get(k) for k in ("PUBLIC_MODE", "ALLOWED_TELEGRAM_USER_IDS", "OWNER_TELEGRAM_USER_ID")}
+    os.environ["PUBLIC_MODE"] = "true"
+    os.environ.pop("ALLOWED_TELEGRAM_USER_IDS", None)
+    os.environ["OWNER_TELEGRAM_USER_ID"] = "9000"
+    try:
+        st = Store(tmp_db.name)
+        now_ts = _dt(2026, 12, 25, 20, 15, 0, tzinfo=_tz.utc).timestamp()
+
+        # --- B. Public /leaderboard (Volume + Referrals + Timeframe + Privacy + Caller outside Top 10) ---
+        for i in range(1, 13):
+            uid = str(1000 + i)
+            st.record_user_activity(uid, username=f"trader{i}", first_name=f"Trader{i}")
+            # Live volume descending for i=1..12: user 1001 gets $1200, user 1012 gets $100
+            amt = (13 - i) * 100
+            ts_order = now_ts - (0 if i <= 4 else (3 * 86400 if i <= 8 else 20 * 86400))
+            st.insert_order(
+                id=f"live-{i}", user_id=uid, mode="live", symbol="NVDAC", side="buy", type="limit",
+                price="100", qty=str(amt / 100), filled_qty=str(amt / 100), avg_price="100",
+                status="complete", liquidity="maker", created_at=ts_order, updated_at=ts_order,
+            )
+            # Dry-run order with huge volume must NOT count in leaderboard
+            st.insert_order(
+                id=f"dry-{i}", user_id=uid, mode="dry", symbol="NVDAC", side="buy", type="limit",
+                price="100", qty="9999", filled_qty="9999", avg_price="100",
+                status="complete", liquidity="maker", created_at=now_ts, updated_at=now_ts,
+            )
+
+        lb_all = st.get_volume_leaderboard("all", limit=10, caller_user_id="1012", now=now_ts)
+        check("Volume leaderboard counts live only and ranks top 10 accurately",
+              len(lb_all["entries"]) == 10 and lb_all["total_traders"] == 12
+              and lb_all["entries"][0]["user_id"] == "1001"
+              and lb_all["entries"][0]["live_volume"] == D("1200")
+              and lb_all["entries"][0]["display_name"].startswith("Trader #"),
+              f"top0={lb_all['entries'][0]}")
+        check("Caller outside Top 10 still gets exact rank and stats",
+              lb_all["caller"]["rank"] == 12 and lb_all["caller"]["live_volume"] == D("100"))
+
+        lb_today = st.get_volume_leaderboard("today", limit=10, caller_user_id="1012", now=now_ts)
+        lb_7d = st.get_volume_leaderboard("7d", limit=10, caller_user_id="1012", now=now_ts)
+        check("Leaderboard timeframe filtering works (Today=4, 7D=8, All=12)",
+              lb_today["total_traders"] == 4 and lb_7d["total_traders"] == 8 and lb_all["total_traders"] == 12)
+
+        # Privacy toggle
+        st.set_user_preferences("1001", leaderboard_public=True)
+        lb_pub = st.get_volume_leaderboard("all", limit=10, caller_user_id="1001", now=now_ts)
+        check("Leaderboard privacy opt-in reveals @username while others stay anonymous",
+              lb_pub["entries"][0]["display_name"] == "@trader1"
+              and lb_pub["entries"][1]["display_name"].startswith("Trader #"))
+
+        # Referral leaderboard
+        code1 = st.get_or_create_referral_code("1001")
+        code2 = st.get_or_create_referral_code("1002")
+        st.record_referral("1003", code1)  # $1000 live vol today
+        st.record_referral("1004", code1)  # $900 live vol today
+        st.record_referral("1005", code2)  # $800 live vol 3d ago
+        rlb = st.get_referral_leaderboard("all", limit=10, caller_user_id="1002", now=now_ts)
+        check("Referral leaderboard ranks by referred live volume & active referrals",
+              rlb["entries"][0]["user_id"] == "1001"
+              and rlb["entries"][0]["referred_volume"] == D("1900")
+              and rlb["entries"][0]["active_traders"] == 2
+              and rlb["caller"]["rank"] == 2 and rlb["caller"]["referred_volume"] == D("800"))
+
+        # --- C. Strategy Presets + spread_ticks ---
+        buy_0 = rules.maker_price("buy", D("100.00"), D("100.10"), D("100.05"), spread_ticks=0)
+        buy_1 = rules.maker_price("buy", D("100.00"), D("100.10"), D("100.05"), spread_ticks=1)
+        sell_0 = rules.maker_price("sell", D("100.00"), D("100.10"), D("100.05"), spread_ticks=0)
+        sell_1 = rules.maker_price("sell", D("100.00"), D("100.10"), D("100.05"), spread_ticks=1)
+        check("maker_price spread_ticks offsets passive quotes away from spread",
+              buy_1 < buy_0 and sell_1 > sell_0, f"buy:{buy_0}->{buy_1}, sell:{sell_0}->{sell_1}")
+
+        class _FakeClient:
+            base_url = "https://example.test"
+            has_key = False
+            def __init__(self):
+                self.books = {
+                    "NVDAC": {"bid": D("180.00"), "ask": D("180.02"), "last_trade": D("180.01"), "received_at": time.time()},
+                    "TSLAC": {"bid": D("250.00"), "ask": D("250.05"), "last_trade": D("250.02"), "received_at": time.time()},
+                    "GOOGLC": {"bid": D("190.00"), "ask": D("190.08"), "last_trade": D("190.04"), "received_at": time.time()},
+                    "AAPLC": {"bid": D("200"), "ask": D("220"), "last_trade": D("210"), "received_at": time.time()},  # 952 bps -> skip
+                    "NVDA": {"bid": D("100"), "ask": None, "last_trade": None, "received_at": time.time()},  # one-sided -> skip
+                    "TSLA": {"bid": D("250"), "ask": D("250.5"), "last_trade": D("250.2"), "received_at": time.time() - 5},
+                }
+                self.assets_map = {
+                    s: {"symbol": s, "tradeable": (s != "TSLA"), "order_types": ["limit", "market"]}
+                    for s in ("NVDAC", "TSLAC", "GOOGLC", "AAPLC", "NVDA", "TSLA")
+                }
+            async def arena_assets(self, max_age=60):
+                return self.assets_map
+            async def book(self, sym, max_age=180, wait=2.0):
+                return self.books.get(sym)
+            async def price(self, sym, max_age=5):
+                b = self.books.get(sym) or {"bid": D("100"), "ask": D("101")}
+                return {"last": (b["bid"] + (b["ask"] or b["bid"])) / 2}
+            async def close(self):
+                pass
+
+        fc = _FakeClient()
+        ust = st.for_user("2001")
+        eng = Engine(fc, ust, dry_run_default=True, fill_timeout=1.0, poll_interval=0.05)
+
+        for pname in ("safe", "balanced", "fast"):
+            p = eng.apply_preset(pname)
+            lim = eng.limits()
+            check(f"Preset '{pname}' applies limits, requote, spread & persists active_preset",
+                  eng.active_preset() == pname
+                  and lim["max_order"] == p["max_order"]
+                  and lim["max_vol"] == p["max_vol"]
+                  and lim["max_loss"] == p["max_loss"]
+                  and eng.maker_requote_sec == p["maker_requote_sec"]
+                  and eng.maker_spread_ticks == p["maker_spread_ticks"])
+
+        # Reload engine on same store -> preset params survive restart
+        eng2 = Engine(fc, ust, dry_run_default=True, fill_timeout=1.0, poll_interval=0.05)
+        check("Preset parameters persist across Engine restart",
+              eng2.active_preset() == "fast" and eng2.maker_requote_sec == 5.0 and eng2.limits()["max_vol"] == D("30000"))
+
+        # --- D. Multi-Pair Auto-Rotation: ranking, execution, persistence & resume ---
+        ranked = await eng2.scan_top_arena_pairs(top_n=3)
+        ranked_syms = [r["symbol"] for r in ranked]
+        check("scan_top_arena_pairs skips illiquid (>500bps), one-sided & untradeable books",
+              ranked_syms == ["NVDAC", "TSLAC", "GOOGLC"], f"got={ranked_syms}")
+
+        # Run a 3-cycle dry-run Auto-Rotate loop and verify it rotates across BTC, ETH, SOL
+        eng2.apply_preset("balanced")
+        # Override paper_fill behavior: in dry-run, maker limit orders match when price crosses; let's use taker for deterministic instant dry-run fill in 0.2s
+        job = await eng2.auto_start_rotate(D("10"), delay_sec=0.02, top_n=3, max_cycles=3, chat_id=1001, strategy="taker")
+        await asyncio.wait_for(job.task, timeout=10.0)
+        cycles = ust.list_cycles("dry", limit=10)
+        rotated_syms = [c["symbol"] for c in cycles if c["status"] == "done"]
+        check("Multi-pair Auto-Rotate completes 3 cycles across distinct ranked pairs",
+              job.cycles_done == 3 and set(rotated_syms) == {"NVDAC", "TSLAC", "GOOGLC"},
+              f"cycles={job.cycles_done}, syms={rotated_syms}")
+
+        # Persistence & resume of ROTATE loop with a held position on ETH
+        ust.save_auto_loop("ROTATE", mode="dry", usd_per_trade="10", delay_sec=0.02, max_cycles=2,
+                           cycles_done=1, strategy="taker", position_qty="0.05", buy_price="250",
+                           chat_id=1001, active=1, rotate_top_n=3, current_symbol="TSLAC")
+        # Give paper ETH balance so resumed sell succeeds
+        ust.insert_order(id="seed-tslac", mode="dry", symbol="TSLAC", side="buy", type="limit",
+                         price="250", qty="0.1", filled_qty="0.1", avg_price="250",
+                         status="complete", liquidity="taker", source="auto")
+        resumed = await eng2.resume_persisted_loops()
+        check("Persisted ROTATE loop resumes cleanly with held current_symbol",
+              len(resumed["resumed"]) == 1 and resumed["resumed"][0]["symbol"] == "ROTATE")
+        if "ROTATE" in eng2.jobs and eng2.jobs["ROTATE"].task:
+            await asyncio.wait_for(eng2.jobs["ROTATE"].task, timeout=10.0)
+
+        # --- E. Instant Loop Alerts & Daily Recap ---
+        alerts_received = []
+        async def _capture_alert(kind, sym, reason):
+            alerts_received.append((kind, sym, reason))
+        eng2.alert_notify = _capture_alert
+        eng2.set_limit("max_vol", D("1"))  # tiny daily cap -> immediate safety stop
+        j_lim = await eng2.auto_start("NVDAC", D("10"), delay_sec=0.05, max_cycles=1, strategy="taker")
+        await asyncio.wait_for(j_lim.task, timeout=5.0)
+        check("Instant loop alert fires when loop hits daily volume limit",
+              len(alerts_received) == 1 and alerts_received[0][0] == "limit" and alerts_received[0][1] == "NVDAC",
+              f"alerts={alerts_received}")
+
+        # Mute loop alerts -> should NOT fire
+        alerts_received.clear()
+        st.set_user_preferences("2001", loop_alerts=False)
+        j_lim2 = await eng2.auto_start("NVDAC", D("10"), delay_sec=0.05, max_cycles=1, strategy="taker")
+        await asyncio.wait_for(j_lim2.task, timeout=5.0)
+        check("Muted loop_alerts suppresses instant loop alerts", len(alerts_received) == 0)
+        st.set_user_preferences("2001", loop_alerts=True)
+
+        # Daily recap text & scheduler
+        recap_txt, recap_meta = bot_mod.build_daily_recap_text(st, "1001", active_loops=1, now=now_ts)
+        check("Daily recap summarizes today's live volume, fills, PnL & referrals",
+              "Daily Recap" in recap_txt and "$1,200.00" in recap_txt and "2 active" in recap_txt
+              and recap_meta["fills"] == 1 and recap_meta["active_referrals"] == 2)
+
+        # Test send_daily_recaps scheduler: skips before 20:00 UTC, sends once at 20:15 UTC, skips opted-out user
+        st.set_setting("u:1001:notify_chat_id", "1001")
+        st.set_setting("u:1002:notify_chat_id", "1002")
+        st.set_user_preferences("1002", daily_recap=False)
+        sent_msgs = []
+        class _FakeBot:
+            async def send_message(self, chat_id, text, **kw):
+                sent_msgs.append((chat_id, text, kw))
+        fake_app = _NS(bot=_FakeBot(), bot_data={"store": st, "engines": {1001: eng2}, "owner_engine": eng2})
+
+        early_ts = _dt(2026, 12, 25, 10, 0, 0, tzinfo=_tz.utc).timestamp()
+        r_early = await bot_mod.send_daily_recaps(fake_app, now=early_ts)
+        check("Daily recap scheduler skips before 20:00 UTC", r_early["sent"] == 0 and r_early.get("reason") == "before_schedule")
+
+        r_send = await bot_mod.send_daily_recaps(fake_app, now=now_ts)
+        check("Daily recap sends to opted-in active user and skips opted-out user",
+              r_send["sent"] == 1 and len(sent_msgs) == 1 and sent_msgs[0][0] == 1001, f"res={r_send}")
+
+        r_dup = await bot_mod.send_daily_recaps(fake_app, now=now_ts + 60)
+        check("Daily recap does not double-send on the same UTC day", r_dup["sent"] == 0 and len(sent_msgs) == 1)
+
+        # --- F. Bot UI / Command / Callback integration checks ---
+        menu_kb = bot_mod.main_menu(eng2, owner=False, admin=False)
+        menu_cbs = [b.callback_data for row in menu_kb.inline_keyboard for b in row]
+        check("Main menu includes Leaderboard, Alerts & Presets buttons",
+              "lb:volume:all" in menu_cbs and "alerts:view" in menu_cbs and "preset:menu" in menu_cbs)
+
+        auto_kb = bot_mod.auto_market_keyboard(eng2)
+        auto_cbs = [b.callback_data for row in auto_kb.inline_keyboard for b in row]
+        check("Auto Trade menu includes Safe/Balanced/Fast presets & Auto-Rotate button",
+              "preset:apply:safe" in auto_cbs and "preset:apply:balanced" in auto_cbs
+              and "preset:apply:fast" in auto_cbs and "arot:menu" in auto_cbs)
+
+        check("All new commands registered in bot.COMMANDS",
+              all(c in bot_mod.COMMANDS for c in ("leaderboard", "lb", "alerts", "preset", "presets")))
+
+        st.close()
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        for ext in ("", "-wal", "-shm"):
+            try:
+                os.unlink(tmp_db.name + ext)
+            except FileNotFoundError:
+                pass
+
 async def main() -> int:
     test_rules()
     client = TrueMarketsClient(None)
@@ -2862,6 +3147,7 @@ async def main() -> int:
     await test_migrated_user_order_sync()
     await test_referral_links()
     await test_withdraw_feature()
+    await test_leaderboard_rotation_alerts_presets()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     print(f"\n==== {passed}/{len(RESULTS)} checks passed ====")
     for n, ok, d in RESULTS:

@@ -131,7 +131,7 @@ def size_from_usd(usd: Decimal, price: Decimal) -> Decimal:
     return round_qty(D(usd) / D(price), D(price), "floor")
 
 
-def maker_price(side: str, bid: Decimal | None, ask: Decimal | None, ref: Decimal) -> Decimal:
+def maker_price(side: str, bid: Decimal | None, ask: Decimal | None, ref: Decimal, spread_ticks: int = 0) -> Decimal:
     """Compute a passive post-only-style limit price that rests on the book without crossing.
 
     - Buy: rests at or below best bid, strictly below best ask when ask is known.
@@ -161,6 +161,11 @@ def maker_price(side: str, bid: Decimal | None, ask: Decimal | None, ref: Decima
                 candidate = ask_d - tick
             if candidate > 0:
                 px = round_price(candidate, "buy")
+        if spread_ticks > 0:
+            tick = bucket_for(px).tick
+            stepped = px - tick * int(spread_ticks)
+            if stepped > 0:
+                px = round_price(stepped, "buy")
         return px
 
     # side == "sell"
@@ -178,4 +183,7 @@ def maker_price(side: str, bid: Decimal | None, ask: Decimal | None, ref: Decima
         if candidate <= bid_d:
             candidate = bid_d + tick
         px = round_price(candidate, "sell")
+    if spread_ticks > 0:
+        tick = bucket_for(px).tick
+        px = round_price(px + tick * int(spread_ticks), "sell")
     return px

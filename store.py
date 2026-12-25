@@ -258,6 +258,37 @@ CREATE INDEX IF NOT EXISTS idx_referrals_referrer ON referrals(referrer_user_id,
 """
 
 
+
+PREFERENCES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS user_preferences (
+  user_id TEXT PRIMARY KEY,
+  leaderboard_public INTEGER NOT NULL DEFAULT 0,
+  loop_alerts INTEGER NOT NULL DEFAULT 1,
+  daily_recap INTEGER NOT NULL DEFAULT 1,
+  recap_last_sent_day TEXT,
+  active_preset TEXT,
+  updated_at REAL NOT NULL
+);
+"""
+
+
+def anonymized_handle(user_id: int | str) -> str:
+    """Deterministic anonymized leaderboard handle like 'Trader #4821'."""
+    uid = str(user_id)
+    num = int(hashlib.sha256(f"truemarket-lb-v1|{uid}".encode("utf-8")).hexdigest()[:6], 16) % 9000 + 1000
+    return f"Trader #{num}"
+
+
+def _timeframe_since(timeframe: str, now: float | None = None) -> tuple[str, float | None]:
+    tf = (timeframe or "all").strip().lower()
+    if tf in ("day", "daily", "today", "24h", "1d"):
+        return "today", utc_day_start(now)
+    if tf in ("7d", "week", "weekly", "7"):
+        ts = now if now is not None else time.time()
+        return "7d", ts - 7 * 86400
+    return "all", None
+
+
 class ReferralCodeError(ValueError):
     """Raised when a custom referral code is invalid, reserved or already taken."""
 
@@ -309,8 +340,14 @@ class Store:
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_cycles_user_mode ON cycles(user_id, mode, id)")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_activity_day ON user_daily_activity(day)")
         self._backfill_user_activity()
+        loop_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(auto_loops)").fetchall()}
+        if "rotate_top_n" not in loop_cols:
+            self.conn.execute("ALTER TABLE auto_loops ADD COLUMN rotate_top_n INTEGER NOT NULL DEFAULT 0")
+        if "current_symbol" not in loop_cols:
+            self.conn.execute("ALTER TABLE auto_loops ADD COLUMN current_symbol TEXT")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_auto_loops_active ON auto_loops(active, user_id)")
         self.conn.executescript(REFERRAL_SCHEMA)
+        self.conn.executescript(PREFERENCES_SCHEMA)
 
     def close(self) -> None:
         with self._lock:
@@ -391,22 +428,25 @@ class Store:
                          delay_sec: float, max_cycles: int = 0, cycles_done: int = 0,
                          strategy: str = "maker", position_qty: str = "0",
                          buy_price: str | None = None, chat_id: int | str | None = None,
-                         active: int = 1) -> None:
+                         active: int = 1, rotate_top_n: int = 0,
+                         current_symbol: str | None = None) -> None:
         now = time.time()
         with self._lock:
             self.conn.execute(
                 "INSERT INTO auto_loops(user_id,symbol,mode,usd_per_trade,delay_sec,max_cycles,cycles_done,"
-                "strategy,position_qty,buy_price,chat_id,active,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "strategy,position_qty,buy_price,chat_id,active,rotate_top_n,current_symbol,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(user_id,symbol) DO UPDATE SET "
                 "mode=excluded.mode, usd_per_trade=excluded.usd_per_trade, delay_sec=excluded.delay_sec, "
                 "max_cycles=excluded.max_cycles, cycles_done=excluded.cycles_done, strategy=excluded.strategy, "
                 "position_qty=excluded.position_qty, buy_price=excluded.buy_price, chat_id=excluded.chat_id, "
-                "active=excluded.active, updated_at=excluded.updated_at",
+                "active=excluded.active, rotate_top_n=excluded.rotate_top_n, "
+                "current_symbol=excluded.current_symbol, updated_at=excluded.updated_at",
                 (str(user_id), symbol.upper(), mode, str(usd_per_trade), float(delay_sec), int(max_cycles),
                  int(cycles_done), str(strategy), str(position_qty),
                  str(buy_price) if buy_price is not None else None,
-                 str(chat_id) if chat_id is not None else None, int(active), now))
+                 str(chat_id) if chat_id is not None else None, int(active), int(rotate_top_n),
+                 current_symbol.upper() if current_symbol else None, now))
             self.conn.commit()
 
     def delete_auto_loop(self, user_id: int | str, symbol: str) -> bool:
@@ -420,9 +460,11 @@ class Store:
                        max_cycles: int = 0, cycles_done: int = 0, strategy: str = "maker",
                        position_qty: str = "0", buy_price: str | None = None,
                        chat_id: int | str | None = None, active: int = 1,
+                       rotate_top_n: int = 0, current_symbol: str | None = None,
                        user_id: int | str = "0") -> None:
         self.upsert_auto_loop(user_id, symbol, mode, usd_per_trade, delay_sec, max_cycles,
-                              cycles_done, strategy, position_qty, buy_price, chat_id, active)
+                              cycles_done, strategy, position_qty, buy_price, chat_id, active,
+                              rotate_top_n=rotate_top_n, current_symbol=current_symbol)
 
     def remove_auto_loop(self, symbol: str, user_id: int | str = "0") -> bool:
         return self.delete_auto_loop(user_id, symbol)
@@ -906,6 +948,229 @@ class Store:
                 "top_referrers": out[:max(0, int(limit))]}
 
 
+
+    # ---------------- user preferences (leaderboard privacy, alerts, daily recap, presets) ----------------
+    def get_user_preferences(self, user_id: int | str) -> dict:
+        uid = str(user_id)
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT user_id, leaderboard_public, loop_alerts, daily_recap, recap_last_sent_day, "
+                "active_preset, updated_at FROM user_preferences WHERE user_id=?",
+                (uid,)).fetchone()
+        if not row:
+            return {
+                "user_id": uid,
+                "leaderboard_public": False,
+                "loop_alerts": True,
+                "daily_recap": True,
+                "recap_last_sent_day": None,
+                "active_preset": None,
+                "updated_at": 0.0,
+            }
+        return {
+            "user_id": uid,
+            "leaderboard_public": bool(row["leaderboard_public"]),
+            "loop_alerts": bool(row["loop_alerts"]),
+            "daily_recap": bool(row["daily_recap"]),
+            "recap_last_sent_day": row["recap_last_sent_day"],
+            "active_preset": row["active_preset"],
+            "updated_at": float(row["updated_at"] or 0.0),
+        }
+
+    def set_user_preferences(self, user_id: int | str, **fields) -> dict:
+        uid = str(user_id)
+        cur = self.get_user_preferences(uid)
+        lb_pub = int(bool(fields["leaderboard_public"])) if "leaderboard_public" in fields else int(cur["leaderboard_public"])
+        loop_al = int(bool(fields["loop_alerts"])) if "loop_alerts" in fields else int(cur["loop_alerts"])
+        recap = int(bool(fields["daily_recap"])) if "daily_recap" in fields else int(cur["daily_recap"])
+        last_day = fields["recap_last_sent_day"] if "recap_last_sent_day" in fields else cur["recap_last_sent_day"]
+        preset = fields["active_preset"] if "active_preset" in fields else cur["active_preset"]
+        now = time.time()
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO user_preferences(user_id, leaderboard_public, loop_alerts, daily_recap, "
+                "recap_last_sent_day, active_preset, updated_at) VALUES(?,?,?,?,?,?,?) "
+                "ON CONFLICT(user_id) DO UPDATE SET "
+                "leaderboard_public=excluded.leaderboard_public, loop_alerts=excluded.loop_alerts, "
+                "daily_recap=excluded.daily_recap, recap_last_sent_day=excluded.recap_last_sent_day, "
+                "active_preset=excluded.active_preset, updated_at=excluded.updated_at",
+                (uid, lb_pub, loop_al, recap, last_day, preset, now))
+            self.conn.commit()
+        return self.get_user_preferences(uid)
+
+    def list_recap_targets(self, day_str: str) -> list[dict]:
+        """Return users with a saved notify_chat_id who have daily_recap enabled and haven't been sent today's recap."""
+        targets: list[dict] = []
+        seen: set[str] = set()
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT key, value FROM settings WHERE key='notify_chat_id' OR key LIKE 'u:%:notify_chat_id'"
+            ).fetchall()
+            owner_id = self.get_setting("owner_id")
+            for r in rows:
+                k = str(r["key"])
+                chat_id = str(r["value"] or "").strip()
+                if not chat_id:
+                    continue
+                if k == "notify_chat_id":
+                    uid = str(owner_id) if owner_id else "0"
+                else:
+                    parts = k.split(":")
+                    if len(parts) != 3:
+                        continue
+                    uid = parts[1]
+                if uid in seen:
+                    continue
+                seen.add(uid)
+                prefs = self.get_user_preferences(uid)
+                if not prefs["daily_recap"]:
+                    continue
+                if prefs["recap_last_sent_day"] == day_str:
+                    continue
+                targets.append({"user_id": uid, "chat_id": chat_id, "prefs": prefs})
+        return targets
+
+    # ---------------- public leaderboard ----------------
+    def _lb_display_name_locked(self, uid: str) -> tuple[str, bool]:
+        pref = self.conn.execute(
+            "SELECT leaderboard_public FROM user_preferences WHERE user_id=?", (uid,)).fetchone()
+        is_pub = bool(pref["leaderboard_public"]) if pref else False
+        if is_pub:
+            u = self.conn.execute("SELECT username, first_name FROM bot_users WHERE user_id=?", (uid,)).fetchone()
+            if u and u["username"]:
+                return f"@{str(u['username']).lstrip('@')}", True
+            if u and u["first_name"]:
+                return str(u["first_name"]), True
+        return anonymized_handle(uid), is_pub
+
+    def get_volume_leaderboard(self, timeframe: str = "all", limit: int = 10,
+                               caller_user_id: int | str | None = None,
+                               now: float | None = None) -> dict:
+        tf, since = _timeframe_since(timeframe, now=now)
+        with self._lock:
+            q = ("SELECT user_id, filled_qty, avg_price, price, created_at FROM orders "
+                 "WHERE mode='live' AND CAST(filled_qty AS REAL) > 0")
+            args: list = []
+            if since is not None:
+                q += " AND created_at >= ?"
+                args.append(float(since))
+            rows = self.conn.execute(q, args).fetchall()
+            totals: dict[str, dict] = {}
+            for r in rows:
+                uid = str(r["user_id"])
+                notional = _live_fill_notional(r)
+                if notional <= 0:
+                    continue
+                acc = totals.setdefault(uid, {"live_volume": Decimal(0), "fills": 0})
+                acc["live_volume"] += notional
+                acc["fills"] += 1
+            ranked = []
+            for uid, acc in totals.items():
+                name, is_pub = self._lb_display_name_locked(uid)
+                ranked.append({
+                    "user_id": uid,
+                    "display_name": name,
+                    "is_public": is_pub,
+                    "live_volume": acc["live_volume"],
+                    "fills": acc["fills"],
+                })
+            ranked.sort(key=lambda x: (-x["live_volume"], -x["fills"], x["user_id"]))
+            for idx, item in enumerate(ranked, 1):
+                item["rank"] = idx
+
+            caller_entry = None
+            if caller_user_id is not None:
+                cuid = str(caller_user_id)
+                for item in ranked:
+                    if item["user_id"] == cuid:
+                        caller_entry = dict(item)
+                        break
+                if caller_entry is None:
+                    cname, cpub = self._lb_display_name_locked(cuid)
+                    caller_entry = {
+                        "rank": None,
+                        "user_id": cuid,
+                        "display_name": cname,
+                        "is_public": cpub,
+                        "live_volume": Decimal(0),
+                        "fills": 0,
+                    }
+        return {
+            "view": "volume",
+            "timeframe": tf,
+            "entries": ranked[:max(0, int(limit))],
+            "total_traders": len(ranked),
+            "caller": caller_entry,
+        }
+
+    def get_referral_leaderboard(self, timeframe: str = "all", limit: int = 10,
+                                 caller_user_id: int | str | None = None,
+                                 now: float | None = None) -> dict:
+        tf, since = _timeframe_since(timeframe, now=now)
+        with self._lock:
+            groups = self.conn.execute(
+                "SELECT referrer_user_id FROM referrals GROUP BY referrer_user_id").fetchall()
+            ranked = []
+            for g in groups:
+                rid = str(g["referrer_user_id"])
+                ref_ids = [str(r["referred_user_id"]) for r in self.conn.execute(
+                    "SELECT referred_user_id FROM referrals WHERE referrer_user_id=?", (rid,)).fetchall()]
+                active = 0
+                vol = Decimal(0)
+                for ref_uid in ref_ids:
+                    q = ("SELECT filled_qty, avg_price, price FROM orders "
+                         "WHERE user_id=? AND mode='live' AND CAST(filled_qty AS REAL) > 0")
+                    args: list = [ref_uid]
+                    if since is not None:
+                        q += " AND created_at >= ?"
+                        args.append(float(since))
+                    orows = self.conn.execute(q, args).fetchall()
+                    user_vol = Decimal(0)
+                    for o in orows:
+                        user_vol += _live_fill_notional(o)
+                    if user_vol > 0:
+                        active += 1
+                        vol += user_vol
+                name, is_pub = self._lb_display_name_locked(rid)
+                ranked.append({
+                    "user_id": rid,
+                    "display_name": name,
+                    "is_public": is_pub,
+                    "referred_volume": vol,
+                    "active_traders": active,
+                    "invited_count": len(ref_ids),
+                })
+            ranked.sort(key=lambda x: (-x["referred_volume"], -x["active_traders"], -x["invited_count"], x["user_id"]))
+            for idx, item in enumerate(ranked, 1):
+                item["rank"] = idx
+
+            caller_entry = None
+            if caller_user_id is not None:
+                cuid = str(caller_user_id)
+                for item in ranked:
+                    if item["user_id"] == cuid:
+                        caller_entry = dict(item)
+                        break
+                if caller_entry is None:
+                    cname, cpub = self._lb_display_name_locked(cuid)
+                    caller_entry = {
+                        "rank": None,
+                        "user_id": cuid,
+                        "display_name": cname,
+                        "is_public": cpub,
+                        "referred_volume": Decimal(0),
+                        "active_traders": 0,
+                        "invited_count": 0,
+                    }
+        return {
+            "view": "referrals",
+            "timeframe": tf,
+            "entries": ranked[:max(0, int(limit))],
+            "total_referrers": len(ranked),
+            "caller": caller_entry,
+        }
+
+
 class UserStore:
     """Strictly isolated per-user view over a shared Store."""
 
@@ -922,12 +1187,20 @@ class UserStore:
     def set_setting(self, key: str, value: str) -> None:
         self._store.set_setting(self._k(key), value)
 
+    def get_user_preferences(self, user_id: int | str | None = None) -> dict:
+        return self._store.get_user_preferences(self.user_id if user_id is None else user_id)
+
+    def set_user_preferences(self, user_id: int | str | None = None, **fields) -> dict:
+        return self._store.set_user_preferences(self.user_id if user_id is None else user_id, **fields)
+
     def upsert_auto_loop(self, symbol: str, mode: str, usd_per_trade: str, delay_sec: float,
                          max_cycles: int = 0, cycles_done: int = 0, strategy: str = "maker",
                          position_qty: str = "0", buy_price: str | None = None,
-                         chat_id: int | str | None = None, active: int = 1) -> None:
-        self._store.upsert_auto_loop(self.user_id, symbol, mode, usd_per_trade, delay_sec,
-                                     max_cycles, cycles_done, strategy, position_qty, buy_price, chat_id, active)
+                         chat_id: int | str | None = None, active: int = 1,
+                         rotate_top_n: int = 0, current_symbol: str | None = None) -> None:
+        self._store.upsert_auto_loop(self.user_id, symbol, mode, usd_per_trade, delay_sec, max_cycles,
+                                     cycles_done, strategy, position_qty, buy_price, chat_id, active,
+                                     rotate_top_n=rotate_top_n, current_symbol=current_symbol)
 
     def delete_auto_loop(self, symbol: str) -> bool:
         return self._store.delete_auto_loop(self.user_id, symbol)
@@ -935,9 +1208,11 @@ class UserStore:
     def save_auto_loop(self, symbol: str, *, mode: str, usd_per_trade: str, delay_sec: float,
                        max_cycles: int = 0, cycles_done: int = 0, strategy: str = "maker",
                        position_qty: str = "0", buy_price: str | None = None,
-                       chat_id: int | str | None = None, active: int = 1) -> None:
-        self._store.upsert_auto_loop(self.user_id, symbol, mode, usd_per_trade, delay_sec,
-                                     max_cycles, cycles_done, strategy, position_qty, buy_price, chat_id, active)
+                       chat_id: int | str | None = None, active: int = 1,
+                       rotate_top_n: int = 0, current_symbol: str | None = None) -> None:
+        self.upsert_auto_loop(symbol, mode, usd_per_trade, delay_sec, max_cycles, cycles_done,
+                              strategy, position_qty, buy_price, chat_id, active,
+                              rotate_top_n=rotate_top_n, current_symbol=current_symbol)
 
     def remove_auto_loop(self, symbol: str) -> bool:
         return self._store.delete_auto_loop(self.user_id, symbol)

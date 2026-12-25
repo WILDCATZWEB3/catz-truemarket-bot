@@ -24,7 +24,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, Con
                           MessageHandler, filters)
 
 import rules
-from engine import Engine, TradeError, maker_share, to_dec, usd
+from engine import Engine, ROTATE_SYMBOL, STRATEGY_PRESETS, TradeError, maker_share, to_dec, usd
 from rules import D, fmt
 from store import Store
 import pnl_card
@@ -211,7 +211,10 @@ def main_menu(engine: Engine | None = None, owner: bool = True, admin: bool | No
          InlineKeyboardButton("📊 Volume", callback_data="volume")],
         [InlineKeyboardButton("📈 Stats", callback_data="stats"),
          InlineKeyboardButton("⚙️ Limits", callback_data="limits")],
-        [InlineKeyboardButton("🔗 Referral", callback_data="referral:refresh")],
+        [InlineKeyboardButton("🔗 Referral", callback_data="referral:refresh"),
+         InlineKeyboardButton("🏆 Leaderboard", callback_data="lb:volume:all")],
+        [InlineKeyboardButton("🔔 Alerts", callback_data="alerts:view"),
+         InlineKeyboardButton("🎛 Presets", callback_data="preset:menu")],
         [InlineKeyboardButton("🤖 Auto Trade", callback_data="auto"),
          InlineKeyboardButton("🛑 Stop Auto", callback_data="autostop")],
         [InlineKeyboardButton("🤖 Auto status", callback_data="autostatus"),
@@ -276,9 +279,24 @@ def auto_running_rows(engine: Engine) -> list[list[InlineKeyboardButton]]:
     return rows
 
 
+def preset_buttons_row(engine: Engine) -> list[InlineKeyboardButton]:
+    active = engine.active_preset()
+    btns = []
+    for key in ("safe", "balanced", "fast"):
+        label = STRATEGY_PRESETS[key]["label"]
+        if active == key:
+            label = f"{label} ✓"
+        btns.append(InlineKeyboardButton(label, callback_data=f"preset:apply:{key}"))
+    return btns
+
+
 def auto_market_keyboard(engine: Engine) -> InlineKeyboardMarkup:
     strat = engine.auto_strategy()
-    rows = [[InlineKeyboardButton(f"Execution: {strategy_label(strat)} (switch)", callback_data="amode:toggle")]]
+    rows = [
+        preset_buttons_row(engine),
+        [InlineKeyboardButton("🔄 Auto-Rotate (Top 3 Active Pairs)", callback_data="arot:menu")],
+        [InlineKeyboardButton(f"Execution: {strategy_label(strat)} (switch)", callback_data="amode:toggle")],
+    ]
     row = []
     for sym in AUTO_MARKETS:
         row.append(InlineKeyboardButton(sym, callback_data=f"am:{sym}"))
@@ -291,6 +309,36 @@ def auto_market_keyboard(engine: Engine) -> InlineKeyboardMarkup:
     rows.append([InlineKeyboardButton("🤖 Auto status", callback_data="autostatus"),
                  InlineKeyboardButton("🏠 Menu", callback_data="menu")])
     return InlineKeyboardMarkup(rows)
+
+
+def arot_size_keyboard(engine: Engine) -> InlineKeyboardMarkup:
+    lim = engine.limits()["max_order"]
+    sizes = [a for a in AUTO_SIZES if a <= lim] or [lim]
+    rows = [[InlineKeyboardButton("$" + fmt(a), callback_data=f"arot:s:{fmt(a)}") for a in sizes]]
+    rows.append([InlineKeyboardButton("⬅️ Auto Trade", callback_data="auto"),
+                 InlineKeyboardButton("🏠 Menu", callback_data="menu")])
+    return InlineKeyboardMarkup(rows)
+
+
+def arot_delay_keyboard(amt: str) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(label, callback_data=f"arot:d:{amt}:{sec}") for sec, label in AUTO_DELAYS[:2]],
+            [InlineKeyboardButton(label, callback_data=f"arot:d:{amt}:{sec}") for sec, label in AUTO_DELAYS[2:]]]
+    rows.append([InlineKeyboardButton("⬅️ Size", callback_data="arot:menu"),
+                 InlineKeyboardButton("🏠 Menu", callback_data="menu")])
+    return InlineKeyboardMarkup(rows)
+
+
+def arot_confirm_keyboard(amt: str, delay: str, top_n: int = 3, engine: Engine | None = None) -> InlineKeyboardMarkup:
+    strat = engine.auto_strategy() if engine is not None else "maker"
+    n_btns = [InlineKeyboardButton(f"Top {n}{' ✓' if n == top_n else ''}", callback_data=f"arot:n:{amt}:{delay}:{n}")
+              for n in (2, 3, 4, 5)]
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"▶️ Start Auto-Rotate (Top {top_n})", callback_data=f"arot:g:{amt}:{delay}:{top_n}")],
+        n_btns,
+        [InlineKeyboardButton(f"Mode: {strategy_label(strat)} (switch)", callback_data=f"arot:mode:{amt}:{delay}:{top_n}")],
+        [InlineKeyboardButton("⬅️ Delay", callback_data=f"arot:s:{amt}"),
+         InlineKeyboardButton("❌ Cancel", callback_data="menu")],
+    ])
 
 
 def auto_size_keyboard(sym: str, engine: Engine) -> InlineKeyboardMarkup:
@@ -340,14 +388,17 @@ def auto_menu_text(engine: Engine) -> str:
                 "passive limit <b>sell at best ask</b> (3× Arena maker points, auto-requoting on BBO drift)")
     else:
         flow = "limit <b>buy at the live ask</b> → hold for the delay → limit <b>sell at the live bid</b>"
-    text = (f"<b>🤖 Auto Trade</b> · {mode_tag(engine)}\n"
+    active_p = engine.active_preset()
+    p_line = f" · Preset: <b>{STRATEGY_PRESETS[active_p]['label']}</b>" if active_p else ""
+    text = (f"<b>🤖 Auto Trade</b> · {mode_tag(engine)}{p_line}\n"
             f"Execution: <b>{strategy_label(strat)}</b>\n\n"
             f"The bot trades by itself: {flow} → repeat until you tap 🛑 Stop Auto.\n\n"
-            "<b>Step 1/3:</b> pick a market 👇")
+            "<b>Step 1/3:</b> tap a <b>Preset</b> (Safe / Balanced / Fast), start <b>🔄 Auto-Rotate</b> across the top active Arena pairs, "
+            "or pick a single market below 👇")
     jobs = engine.auto_status()
     if jobs:
         text += "\n\n" + auto_status_text(engine)
-    text += "\n\nOr type: <code>/auto TSLAC 10 120</code> or <code>/auto mode maker|taker</code>"
+    text += "\n\nOr type: <code>/auto rotate 10 120</code> · <code>/auto TSLAC 10 120</code> · <code>/preset safe|balanced|fast</code>"
     return text
 
 
@@ -727,7 +778,13 @@ def auto_status_text(engine: Engine) -> str:
     for j in jobs:
         mc = j["max_cycles"] or "∞"
         st_tag = "maker" if j.get("strategy", "maker") == "maker" else "taker"
-        lines.append(f"{esc(j['symbol'])} ({st_tag}): {usd(j['usd'])}/trade · delay {int(j['delay'])}s · cycles {j['done']}/{mc} · {esc(j['state'])}")
+        if j.get("rotate"):
+            cur_s = j.get("current_symbol") or "-"
+            pairs_s = ", ".join(j.get("rotate_pairs") or []) or "-"
+            lines.append(f"🔄 ROTATE ({st_tag}, top {j.get('rotate_top_n') or 3}): now <b>{esc(cur_s)}</b> [{esc(pairs_s)}] · "
+                         f"{usd(j['usd'])}/trade · delay {int(j['delay'])}s · cycles {j['done']}/{mc} · {esc(j['state'])}")
+        else:
+            lines.append(f"{esc(j['symbol'])} ({st_tag}): {usd(j['usd'])}/trade · delay {int(j['delay'])}s · cycles {j['done']}/{mc} · {esc(j['state'])}")
     if engine.kill_switch:
         lines.append("🛑 Kill switch is active (cleared by /auto start).")
     recent = engine.store.list_cycles(engine.mode, 5)
@@ -746,6 +803,15 @@ def limits_text(engine: Engine) -> str:
 
 
 # ---------------- command handlers ----------------
+def loop_alert_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🤖 Auto Trade", callback_data="auto"),
+         InlineKeyboardButton("⚙️ Limits", callback_data="limits")],
+        [InlineKeyboardButton("🔇 Mute Loop Alerts", callback_data="alerts:toggle:loop"),
+         InlineKeyboardButton("🔔 Alert Settings", callback_data="alerts:view")],
+    ])
+
+
 def _attach_user_notify(application: Application, engine: Engine, owner: bool) -> None:
     env_chat = os.environ.get("NOTIFY_CHAT_ID") if owner else None
 
@@ -754,7 +820,29 @@ def _attach_user_notify(application: Application, engine: Engine, owner: bool) -
         if target:
             await application.bot.send_message(int(target), text)
 
+    async def alert_notify(kind: str, symbol: str, reason: str):
+        target = env_chat or engine.store.get_setting("notify_chat_id")
+        if not target:
+            return
+        tag = mode_tag(engine)
+        title_map = {
+            "limit": "Daily limit reached",
+            "api_error": "Repeated API errors",
+            "buy_failed": "Buy failed",
+            "sell_failed": "Sell failed",
+            "partial_sell": "Partial sell — position still held",
+            "untradeable": "Market unavailable",
+            "error": "Loop stopped unexpectedly",
+        }
+        title = title_map.get(kind, "Loop stopped")
+        msg = (f"🚨 <b>Loop Alert: {esc(title)}</b> · {tag}\n"
+               f"<b>Market:</b> {esc(symbol)}\n"
+               f"<b>Reason:</b> {esc(reason)}")
+        await application.bot.send_message(
+            int(target), msg, reply_markup=loop_alert_keyboard(), parse_mode=ParseMode.HTML)
+
     engine.notify = notify
+    engine.alert_notify = alert_notify
 
 
 def get_user_engine(application: Application, user_id: int) -> Engine:
@@ -981,6 +1069,22 @@ async def cmd_pnlcard(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await reply(update, f"❌ Could not render the P&amp;L card ({esc(type(exc).__name__)}).")
 
 
+async def start_auto_rotate_and_reply(update: Update, engine: Engine, amount: Decimal, delay: float,
+                                      top_n: int = 3, max_cycles: int = 0, strategy: str | None = None):
+    chat_id = update.effective_chat.id if update.effective_chat else None
+    job = await engine.auto_start_rotate(amount, delay, top_n=top_n, max_cycles=max_cycles,
+                                         chat_id=chat_id, strategy=strategy)
+    mc = f"{max_cycles} cycles" if max_cycles else "until you stop"
+    pairs_str = ", ".join(job.rotate_pairs)
+    await reply(update,
+                f"🔄 <b>Auto-Rotate started</b> · {mode_tag(engine)}\n"
+                f"Top {job.rotate_top_n} pairs: <b>{esc(pairs_str)}</b>\n"
+                f"Size: <b>{usd(job.usd_per_trade)}</b>/trade · Hold: <b>{delay_label(job.delay_sec)}</b> · "
+                f"Mode: <b>{strategy_label(job.strategy)}</b> ({mc}).\n\n"
+                "Re-scans the 20 Arena books automatically and respects all safety caps.",
+                auto_running_keyboard(engine))
+
+
 async def start_auto_and_reply(update: Update, engine: Engine, sym: str, amount: Decimal, delay: float,
                               max_cycles: int = 0, strategy: str | None = None):
     job = await engine.auto_start(sym, amount, delay, max_cycles, update.effective_chat.id, strategy=strategy)
@@ -1020,6 +1124,21 @@ async def cmd_auto(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         + "\n" + auto_status_text(engine), auto_running_keyboard(engine))
         elif sub == "status":
             await reply(update, auto_status_text(engine), auto_running_keyboard(engine))
+        elif sub == "rotate":
+            rest = args[1:]
+            if not rest:
+                await reply(update,
+                            f"<b>🔄 Multi-Pair Auto-Rotate</b> · {mode_tag(engine)}\n\n"
+                            "Scans live True Markets Arena orderbooks across all 20 pairs, picks the tightest &amp; most active books, "
+                            "and rotates Maker-First quoting automatically.\n\n"
+                            "<b>Step 1/3:</b> pick USD size per trade 👇",
+                            arot_size_keyboard(engine))
+            else:
+                amt = to_dec(rest[0], "usd_per_trade")
+                delay = parse_delay(rest[1]) if len(rest) > 1 else 120.0
+                top_n = int(rest[2]) if len(rest) > 2 else 3
+                strat = rest[3] if len(rest) > 3 else None
+                await start_auto_rotate_and_reply(update, engine, amt, delay, top_n=top_n, strategy=strat)
         elif sub == "mode":
             if len(args) < 2:
                 await reply(update, f"Current Auto Trade mode: <b>{strategy_label(engine.auto_strategy())}</b>\n"
@@ -2160,6 +2279,305 @@ async def cmd_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ---------------- callbacks ----------------
+
+# ---------------- public /leaderboard ----------------
+def _lb_tf_label(tf: str) -> str:
+    return {"today": "Today", "7d": "7D", "all": "All-Time"}.get(tf, "All-Time")
+
+
+def leaderboard_keyboard(view: str, tf: str, caller_public: bool) -> InlineKeyboardMarkup:
+    v = "referrals" if view == "referrals" else "volume"
+    t = tf if tf in ("today", "7d", "all") else "all"
+    priv_label = "🙈 Stay anonymous" if caller_public else "👁 Show my @handle"
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(f"📊 Top Traders{' ✓' if v == 'volume' else ''}", callback_data=f"lb:volume:{t}"),
+            InlineKeyboardButton(f"🔗 Top Referrers{' ✓' if v == 'referrals' else ''}", callback_data=f"lb:referrals:{t}"),
+        ],
+        [
+            InlineKeyboardButton(f"Today{' ✓' if t == 'today' else ''}", callback_data=f"lb:{v}:today"),
+            InlineKeyboardButton(f"7D{' ✓' if t == '7d' else ''}", callback_data=f"lb:{v}:7d"),
+            InlineKeyboardButton(f"All-Time{' ✓' if t == 'all' else ''}", callback_data=f"lb:{v}:all"),
+        ],
+        [InlineKeyboardButton(priv_label, callback_data=f"lb:privacy:{v}:{t}")],
+        [
+            InlineKeyboardButton("🔄 Refresh", callback_data=f"lb:{v}:{t}"),
+            InlineKeyboardButton("🏠 Menu", callback_data="menu"),
+        ],
+    ])
+
+
+def leaderboard_view(store: Store, caller_user_id: int | str, view: str = "volume",
+                     timeframe: str = "all", now: float | None = None) -> tuple[str, InlineKeyboardMarkup]:
+    v = "referrals" if (view or "").strip().lower() in ("referrals", "ref", "referrers") else "volume"
+    tf_raw = (timeframe or "all").strip().lower()
+    tf = "today" if tf_raw in ("today", "day", "daily", "24h", "1d") else ("7d" if tf_raw in ("7d", "week", "weekly") else "all")
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+
+    if v == "volume":
+        data = store.get_volume_leaderboard(timeframe=tf, limit=10, caller_user_id=caller_user_id, now=now)
+        lines = [f"<b>🏆 Top Traders · Live Volume ({_lb_tf_label(data['timeframe'])})</b>"]
+        if not data["entries"]:
+            lines.append("\nNo live filled volume recorded in this timeframe yet.")
+        else:
+            lines.append("")
+            for e in data["entries"]:
+                prefix = medals.get(e["rank"], f"#{e['rank']}")
+                lines.append(f"{prefix} <b>{esc(e['display_name'])}</b> — {usd(e['live_volume'])} ({e['fills']} fills)")
+        c = data["caller"]
+        rank_s = f"#{c['rank']} of {data['total_traders']}" if c["rank"] else "Unranked"
+        vis_s = "Public (@handle)" if c["is_public"] else "Anonymous"
+        lines.append(f"\n<b>Your rank:</b> {rank_s} · {esc(c['display_name'])}")
+        lines.append(f"<b>Your live volume:</b> {usd(c['live_volume'])} ({c['fills']} fills)")
+        lines.append(f"<b>Privacy:</b> {vis_s}")
+        return "\n".join(lines), leaderboard_keyboard(v, data["timeframe"], bool(c["is_public"]))
+
+    data = store.get_referral_leaderboard(timeframe=tf, limit=10, caller_user_id=caller_user_id, now=now)
+    lines = [f"<b>🏆 Top Referrers · Referred Live Volume ({_lb_tf_label(data['timeframe'])})</b>"]
+    if not data["entries"]:
+        lines.append("\nNo referrals recorded yet. Share your link with /referral.")
+    else:
+        lines.append("")
+        for e in data["entries"]:
+            prefix = medals.get(e["rank"], f"#{e['rank']}")
+            lines.append(
+                f"{prefix} <b>{esc(e['display_name'])}</b> — {usd(e['referred_volume'])} "
+                f"({e['active_traders']} active / {e['invited_count']} invited)"
+            )
+    c = data["caller"]
+    rank_s = f"#{c['rank']} of {data['total_referrers']}" if c["rank"] else "Unranked"
+    vis_s = "Public (@handle)" if c["is_public"] else "Anonymous"
+    lines.append(f"\n<b>Your rank:</b> {rank_s} · {esc(c['display_name'])}")
+    lines.append(
+        f"<b>Your referred volume:</b> {usd(c['referred_volume'])} "
+        f"({c['active_traders']} active / {c['invited_count']} invited)"
+    )
+    lines.append(f"<b>Privacy:</b> {vis_s}")
+    return "\n".join(lines), leaderboard_keyboard(v, data["timeframe"], bool(c["is_public"]))
+
+
+async def cmd_leaderboard(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await guard(update, context):
+        return
+    store: Store = context.application.bot_data["store"]
+    uid = update.effective_user.id
+    args = [a.lower() for a in (context.args or [])]
+    view = "volume"
+    tf = "all"
+    for a in args:
+        if a in ("ref", "refs", "referral", "referrals", "referrers"):
+            view = "referrals"
+        elif a in ("vol", "volume", "traders"):
+            view = "volume"
+        elif a in ("today", "day", "daily", "24h", "1d", "7d", "week", "weekly", "all"):
+            tf = a
+    text, kb = leaderboard_view(store, uid, view=view, timeframe=tf)
+    await reply(update, text, kb)
+
+
+# ---------------- /alerts & daily recap ----------------
+def alerts_keyboard(prefs: dict) -> InlineKeyboardMarkup:
+    recap_s = "ON" if prefs["daily_recap"] else "OFF"
+    loop_s = "ON" if prefs["loop_alerts"] else "OFF"
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"🔔 Daily Recap: {recap_s}", callback_data="alerts:toggle:recap")],
+        [InlineKeyboardButton(f"🚨 Loop Alerts: {loop_s}", callback_data="alerts:toggle:loop")],
+        [InlineKeyboardButton("📊 Send Recap Now", callback_data="alerts:recap_now")],
+        [InlineKeyboardButton("🏠 Menu", callback_data="menu")],
+    ])
+
+
+def alerts_view(store: Store, user_id: int | str) -> tuple[str, InlineKeyboardMarkup]:
+    prefs = store.get_user_preferences(user_id)
+    recap_s = "✅ ON (daily ~21:00 WAT / 20:00 UTC)" if prefs["daily_recap"] else "🔇 OFF"
+    loop_s = "✅ ON (instant ping on limits/errors)" if prefs["loop_alerts"] else "🔇 OFF"
+    text = (
+        "<b>🔔 Alerts &amp; Daily Recap</b>\n\n"
+        f"<b>Daily Recap:</b> {recap_s}\n"
+        f"<b>Loop Alerts:</b> {loop_s}\n\n"
+        "• <b>Loop Alerts</b> ping you immediately if an auto loop hits your daily volume/loss limit, the $30,000 cap, or repeated API errors.\n"
+        "• <b>Daily Recap</b> summarizes your fills, live volume farmed, net PnL, and active referrals."
+    )
+    return text, alerts_keyboard(prefs)
+
+
+def build_daily_recap_text(store: Store, user_id: int | str, active_loops: int = 0,
+                           now: float | None = None) -> tuple[str, dict]:
+    uid = str(user_id)
+    ts = now if now is not None else time.time()
+    day_label = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
+    perf = store.performance_stats("live", timeframe="today", user_id=uid, now=ts)
+    all_perf = store.performance_stats("live", timeframe="all", user_id=uid, now=ts)
+    ref = store.get_referral_stats(uid, recent_limit=0)
+
+    fills = int(perf["fills"])
+    vol = perf["volume"]
+    net_pnl = perf["realized_pnl"]
+    pts = perf["points"]
+    maker_pct = f"{perf['maker_ratio']:.1f}%" if vol > 0 else "—"
+    has_activity = fills > 0 or vol > 0 or ref["active_traders"] > 0 or active_loops > 0
+
+    lines = [
+        f"<b>📊 Daily Recap · {day_label} (UTC)</b>",
+        "",
+        f"<b>Today's Live Volume:</b> {usd(vol)}",
+        f"<b>Fills:</b> {fills} · <b>Maker Share:</b> {maker_pct}",
+        f"<b>Net Realized PnL:</b> {_signed_usd(net_pnl)}",
+        f"<b>Est. Arena Points:</b> {pts:,.1f}",
+        f"<b>Active Loops:</b> {active_loops}",
+        "",
+        f"<b>Referrals:</b> {ref['active_traders']} active / {ref['invited_count']} invited · "
+        f"Referred Vol: {usd(ref['total_referred_volume'])}",
+        f"<b>All-Time Live Volume:</b> {usd(all_perf['volume'])}",
+    ]
+    return "\n".join(lines), {
+        "day": day_label,
+        "fills": fills,
+        "volume": vol,
+        "net_pnl": net_pnl,
+        "est_points": pts,
+        "active_referrals": ref["active_traders"],
+        "referred_volume": ref["total_referred_volume"],
+        "has_activity": has_activity,
+    }
+
+
+async def send_daily_recaps(application: Application, now: float | None = None, force: bool = False) -> dict:
+    """Send daily recap digests to opted-in users who haven't received today's recap yet."""
+    store: Store = application.bot_data["store"]
+    ts = now if now is not None else time.time()
+    dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+    day_str = dt.strftime("%Y-%m-%d")
+    recap_hour_utc = int(os.environ.get("DAILY_RECAP_UTC_HOUR", "20"))
+    if not force and dt.hour < recap_hour_utc:
+        return {"day": day_str, "sent": 0, "skipped": 0, "reason": "before_schedule"}
+
+    targets = store.list_recap_targets(day_str)
+    sent = 0
+    skipped = 0
+    errors = 0
+    engines_map: dict[int, Engine] = application.bot_data.get("engines") or {}
+    owner_eng: Engine | None = application.bot_data.get("owner_engine")
+
+    for t in targets:
+        uid = t["user_id"]
+        chat_id = t["chat_id"]
+        eng = engines_map.get(int(uid)) if uid.isdigit() else None
+        if eng is None and owner_eng is not None and (uid == "0" or (uid.isdigit() and is_owner(store, int(uid)))):
+            eng = owner_eng
+        active_loops = len(eng.auto_status()) if eng is not None else 0
+        text, meta = build_daily_recap_text(store, uid, active_loops=active_loops, now=ts)
+        if not force and not meta["has_activity"] and not store.has_user_key(uid):
+            skipped += 1
+            continue
+        try:
+            await application.bot.send_message(
+                int(chat_id), text,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("📈 Full Stats", callback_data="stats"),
+                     InlineKeyboardButton("🔔 Alert Settings", callback_data="alerts:view")]
+                ]),
+                parse_mode=ParseMode.HTML,
+            )
+            store.set_user_preferences(uid, recap_last_sent_day=day_str)
+            sent += 1
+        except Exception as exc:  # noqa: BLE001
+            log.warning("daily recap send failed for user %s: %s", uid, exc)
+            errors += 1
+    return {"day": day_str, "sent": sent, "skipped": skipped, "errors": errors}
+
+
+async def _daily_recap_loop(application: Application) -> None:
+    interval = float(os.environ.get("DAILY_RECAP_POLL_SEC", "60"))
+    try:
+        while True:
+            try:
+                res = await send_daily_recaps(application)
+                if res.get("sent"):
+                    log.info("daily recaps sent: %s", res)
+            except Exception:  # noqa: BLE001
+                log.exception("daily recap scheduler error")
+            await asyncio.sleep(max(10.0, interval))
+    except asyncio.CancelledError:
+        return
+
+
+async def cmd_alerts(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await guard(update, context):
+        return
+    store: Store = context.application.bot_data["store"]
+    text, kb = alerts_view(store, update.effective_user.id)
+    await reply(update, text, kb)
+
+
+# ---------------- /preset (Safe / Balanced / Fast) ----------------
+def preset_menu_view(engine: Engine) -> tuple[str, InlineKeyboardMarkup]:
+    active = engine.active_preset()
+    lines = [
+        f"<b>🎛 Strategy Presets</b> · {mode_tag(engine)}",
+        f"Active preset: <b>{STRATEGY_PRESETS[active]['label'] if active else 'Custom'}</b>",
+        "",
+    ]
+    for key in ("safe", "balanced", "fast"):
+        p = STRATEGY_PRESETS[key]
+        mark = " ← active" if active == key else ""
+        lines.append(
+            f"<b>{p['label']}</b>{mark}\n"
+            f"• {esc(p['summary'])}\n"
+            f"• Order: <b>{usd(p['usd_per_trade'])}</b> (max {usd(p['max_order'])}) · Hold: <b>{delay_label(p['delay_sec'])}</b>\n"
+            f"• Requote: <b>{int(p['maker_requote_sec'])}s</b> (×{p['maker_max_requotes']}) · Offset: <b>{p['maker_spread_ticks']} tick</b>\n"
+            f"• Daily caps: Vol <b>{usd(p['max_vol'])}</b> · Loss <b>{usd(p['max_loss'])}</b>\n"
+        )
+    kb = InlineKeyboardMarkup([
+        preset_buttons_row(engine),
+        [InlineKeyboardButton("🤖 Open Auto Trade", callback_data="auto"),
+         InlineKeyboardButton("🏠 Menu", callback_data="menu")],
+    ])
+    return "\n".join(lines), kb
+
+
+def preset_applied_view(engine: Engine, p: dict) -> tuple[str, InlineKeyboardMarkup]:
+    amt_s = fmt(p["usd_per_trade"])
+    delay_s = str(int(p["delay_sec"]))
+    text = (
+        f"✅ <b>Preset Applied: {p['label']}</b> · {mode_tag(engine)}\n\n"
+        f"<b>Execution:</b> {strategy_label(p['strategy'])}\n"
+        f"<b>Default Order Size:</b> {usd(p['usd_per_trade'])} (Max order: {usd(p['max_order'])})\n"
+        f"<b>Hold Delay:</b> {delay_label(p['delay_sec'])}\n"
+        f"<b>Maker Requote:</b> every {int(p['maker_requote_sec'])}s (up to {p['maker_max_requotes']}×)\n"
+        f"<b>Spread Offset:</b> {p['maker_spread_ticks']} tick{'s' if p['maker_spread_ticks'] != 1 else ''}\n"
+        f"<b>Daily Volume Cap:</b> {usd(p['max_vol'])}\n"
+        f"<b>Daily Loss Limit:</b> {usd(p['max_loss'])}\n\n"
+        "Ready to farm with one tap 👇"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"🔄 Start Auto-Rotate ({usd(p['usd_per_trade'])} · {delay_label(p['delay_sec'])})",
+                              callback_data=f"arot:g:{amt_s}:{delay_s}:3")],
+        [InlineKeyboardButton("🤖 Pick a Single Market", callback_data="auto")],
+        preset_buttons_row(engine),
+        [InlineKeyboardButton("🏠 Menu", callback_data="menu")],
+    ])
+    return text, kb
+
+
+async def cmd_preset(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await guard(update, context):
+        return
+    engine = E(context, update)
+    args = list(context.args or [])
+    if not args:
+        text, kb = preset_menu_view(engine)
+        await reply(update, text, kb)
+        return
+    try:
+        p = engine.apply_preset(args[0])
+        text, kb = preset_applied_view(engine, p)
+        await reply(update, text, kb)
+    except TradeError as exc:
+        text, kb = preset_menu_view(engine)
+        await reply(update, "❌ " + esc(exc) + "\n\n" + text, kb)
+
+
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     data0 = q.data or ""
@@ -2369,6 +2787,82 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             else:
                 store.set_setting("owner_id", str(update.effective_user.id))
                 await reply(update, f"🔒 Locked to user ID <code>{update.effective_user.id}</code>.", menu)
+        elif data.startswith("lb:"):
+            parts = data.split(":")
+            uid = update.effective_user.id
+            if len(parts) >= 4 and parts[1] == "privacy":
+                cur_p = store.get_user_preferences(uid)
+                store.set_user_preferences(uid, leaderboard_public=not cur_p["leaderboard_public"])
+                view, tf = parts[2], parts[3]
+            else:
+                view = parts[1] if len(parts) > 1 else "volume"
+                tf = parts[2] if len(parts) > 2 else "all"
+            text, kb = leaderboard_view(store, uid, view=view, timeframe=tf)
+            await reply(update, text, kb)
+        elif data.startswith("alerts:"):
+            parts = data.split(":")
+            uid = update.effective_user.id
+            act = parts[1] if len(parts) > 1 else "view"
+            if act == "toggle" and len(parts) > 2:
+                cur_p = store.get_user_preferences(uid)
+                if parts[2] == "recap":
+                    store.set_user_preferences(uid, daily_recap=not cur_p["daily_recap"])
+                elif parts[2] == "loop":
+                    store.set_user_preferences(uid, loop_alerts=not cur_p["loop_alerts"])
+                text, kb = alerts_view(store, uid)
+                await reply(update, text, kb)
+            elif act == "recap_now":
+                text, _ = build_daily_recap_text(store, uid, active_loops=len(engine.auto_status()))
+                await reply(update, text, InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔔 Back to Alerts", callback_data="alerts:view"),
+                     InlineKeyboardButton("🏠 Menu", callback_data="menu")]
+                ]))
+            else:
+                text, kb = alerts_view(store, uid)
+                await reply(update, text, kb)
+        elif data.startswith("preset:"):
+            parts = data.split(":")
+            if len(parts) >= 3 and parts[1] == "apply":
+                p = engine.apply_preset(parts[2])
+                text, kb = preset_applied_view(engine, p)
+                await reply(update, text, kb)
+            else:
+                text, kb = preset_menu_view(engine)
+                await reply(update, text, kb)
+        elif data.startswith("arot:"):
+            parts = data.split(":")
+            act = parts[1] if len(parts) > 1 else "menu"
+            if act == "menu":
+                await reply(update,
+                            f"<b>🔄 Multi-Pair Auto-Rotate</b> · {mode_tag(engine)}\n\n"
+                            "Scans live Arena orderbooks across the 20 pairs and rotates Maker-First quoting across the top active markets.\n\n"
+                            "<b>Step 1/3:</b> pick USD size per trade 👇",
+                            arot_size_keyboard(engine))
+            elif act == "s" and len(parts) >= 3:
+                amt = parts[2]
+                await reply(update,
+                            f"<b>🔄 Auto-Rotate</b> · Size: <b>$" + f"{esc(amt)}</b>/trade\n\n"
+                            "<b>Step 2/3:</b> how long to hold between buy and sell? 👇",
+                            arot_delay_keyboard(amt))
+            elif act in ("d", "n", "mode") and len(parts) >= 4:
+                amt, delay = parts[2], parts[3]
+                top_n = int(parts[4]) if len(parts) >= 5 else 3
+                if act == "mode":
+                    nxt = "taker" if engine.auto_strategy() == "maker" else "maker"
+                    engine.set_auto_strategy(nxt)
+                strat = engine.auto_strategy()
+                await reply(update,
+                            f"<b>🔄 Confirm Auto-Rotate</b> · {mode_tag(engine)}\n\n"
+                            f"Pairs: <b>Top {top_n} most active Arena books</b>\n"
+                            f"Size: <b>$" + f"{esc(amt)}</b> per trade\n"
+                            f"Hold: <b>{delay_label(delay)}</b> between buy and sell\n"
+                            f"Execution: <b>{strategy_label(strat)}</b>\n\n"
+                            + ("⚠️ LIVE: this uses real funds.\n" if not engine.is_dry else "")
+                            + "Tap ▶️ Start Auto-Rotate to begin.",
+                            arot_confirm_keyboard(amt, delay, top_n=top_n, engine=engine))
+            elif act == "g" and len(parts) >= 5:
+                amt, delay, top_n = parts[2], parts[3], int(parts[4])
+                await start_auto_rotate_and_reply(update, engine, D(amt), float(delay), top_n=top_n)
         elif data == "live:yes":
             if not engine.client.has_key:
                 await reply(update, "🔑 Connect your API key first with /connect before enabling LIVE mode.", menu)
@@ -2404,6 +2898,11 @@ COMMANDS = {
     "analytics": cmd_analytics,
     "referral": cmd_referral,
     "referrals": cmd_referral,
+    "leaderboard": cmd_leaderboard,
+    "lb": cmd_leaderboard,
+    "alerts": cmd_alerts,
+    "preset": cmd_preset,
+    "presets": cmd_preset,
 }
 
 
@@ -2452,6 +2951,13 @@ async def restore_persisted_state(application: Application) -> dict:
 async def graceful_shutdown(application: Application, timeout: float = 10.0) -> dict:
     """Clean SIGTERM/SIGINT shutdown: stop active loops (preserving state), cancel open orders, flush & close."""
     log.info("graceful shutdown starting...")
+    recap_task = application.bot_data.pop("daily_recap_task", None)
+    if recap_task is not None and not recap_task.done():
+        recap_task.cancel()
+        try:
+            await asyncio.wait_for(asyncio.gather(recap_task, return_exceptions=True), timeout=2.0)
+        except Exception:  # noqa: BLE001
+            pass
     owner_engine: Engine | None = application.bot_data.get("owner_engine")
     user_engines: dict[int, Engine] = application.bot_data.get("engines") or {}
     seen: set[int] = set()
@@ -2558,6 +3064,9 @@ def build_app(token: str, engine: Engine, store: Store) -> Application:
                 BotCommand("deposit", "💰 Deposit: your True Markets deposit address + QR"),
                 BotCommand("withdraw", "💸 Withdraw: send funds to an external wallet"),
                 BotCommand("referral", "🔗 Referral: your personal invite link and referral stats"),
+                BotCommand("leaderboard", "🏆 Public leaderboard: Top Traders & Top Referrers"),
+                BotCommand("alerts", "🔔 Daily recap & instant loop alerts"),
+                BotCommand("preset", "🎛 One-tap strategy presets: Safe / Balanced / Fast"),
             ])
         except Exception as exc:  # noqa: BLE001
             log.warning("set_my_commands failed: %s", type(exc).__name__)
@@ -2566,6 +3075,8 @@ def build_app(token: str, engine: Engine, store: Store) -> Application:
             log.info("startup state restore complete: %s", restored)
         except Exception as exc:  # noqa: BLE001
             log.warning("startup state restore failed: %s", exc)
+        application.bot_data["daily_recap_task"] = asyncio.create_task(
+            _daily_recap_loop(application), name="daily-recap-scheduler")
         log.info("bot ready in %s mode (public=%s, strategy=%s)",
                  engine.mode, is_public_mode(), engine.auto_strategy())
 
