@@ -393,6 +393,16 @@ class Store:
 
     # orders
     def insert_order(self, **o) -> None:
+        """Insert an order row. Never raises on a duplicate orders.id.
+
+        orders.id is the exchange order id (a global primary key). When the same True Markets
+        account is used from a different Telegram user (e.g. the owner migrated accounts), the row
+        already exists under the previous Telegram user id. In that case, if both Telegram users
+        are linked to the same True Markets key_id, the existing row (and that previous user's
+        other orders and cycles) is moved to the inserting user so their history stays complete.
+        If the existing row belongs to the same user, or to a user with a different key, the
+        insert is skipped instead of crashing.
+        """
         now = time.time()
         o.setdefault("user_id", "0")
         o["user_id"] = str(o["user_id"])
@@ -400,8 +410,57 @@ class Store:
         o["updated_at"] = now
         cols = ",".join(o)
         with self._lock:
-            self.conn.execute(f"INSERT INTO orders({cols}) VALUES({','.join('?' * len(o))})", tuple(o.values()))
-            self.conn.commit()
+            try:
+                self.conn.execute(f"INSERT INTO orders({cols}) VALUES({','.join('?' * len(o))})", tuple(o.values()))
+                self.conn.commit()
+                return
+            except sqlite3.IntegrityError as exc:
+                self.conn.rollback()
+                if "orders.id" not in str(exc) or o.get("id") is None:
+                    raise
+            row = self.conn.execute("SELECT user_id FROM orders WHERE id=?", (str(o["id"]),)).fetchone()
+            if row is None:
+                return
+            prev = str(row["user_id"])
+            if prev != o["user_id"] and prev in self._same_key_user_ids_locked(o["user_id"]):
+                self._adopt_user_history_locked(prev, o["user_id"])
+                self.conn.commit()
+
+    def _same_key_user_ids_locked(self, user_id: str) -> list[str]:
+        """Other Telegram user ids whose stored True Markets key_id equals this user's key_id."""
+        row = self.conn.execute("SELECT key_id FROM users WHERE user_id=?", (str(user_id),)).fetchone()
+        if not row or not row["key_id"]:
+            return []
+        rows = self.conn.execute("SELECT user_id FROM users WHERE key_id=? AND user_id<>?",
+                                 (row["key_id"], str(user_id))).fetchall()
+        return [str(r["user_id"]) for r in rows]
+
+    def _adopt_user_history_locked(self, from_uid: str, to_uid: str) -> tuple[int, int]:
+        o = self.conn.execute("UPDATE orders SET user_id=? WHERE user_id=?", (str(to_uid), str(from_uid))).rowcount
+        c = self.conn.execute("UPDATE cycles SET user_id=? WHERE user_id=?", (str(to_uid), str(from_uid))).rowcount
+        return int(o or 0), int(c or 0)
+
+    def adopt_history_from_same_key(self, user_id: int | str) -> dict:
+        """Move orders and cycles saved under other Telegram ids that share this user's True Markets key.
+
+        Used when a person reconnects the same API key from a new Telegram account. Settings,
+        notification chats, stored keys and auto loops are deliberately left untouched.
+        """
+        uid = str(user_id)
+        moved = {"from": [], "orders": 0, "cycles": 0}
+        with self._lock:
+            for prev in self._same_key_user_ids_locked(uid):
+                n_orders = self.conn.execute("SELECT COUNT(*) FROM orders WHERE user_id=?", (prev,)).fetchone()[0]
+                n_cycles = self.conn.execute("SELECT COUNT(*) FROM cycles WHERE user_id=?", (prev,)).fetchone()[0]
+                if not n_orders and not n_cycles:
+                    continue
+                o, c = self._adopt_user_history_locked(prev, uid)
+                moved["from"].append(prev)
+                moved["orders"] += o
+                moved["cycles"] += c
+            if moved["from"]:
+                self.conn.commit()
+        return moved
 
     def update_order(self, order_id: str, user_id: str | None = None, **fields) -> None:
         fields["updated_at"] = time.time()
@@ -668,6 +727,9 @@ class UserStore:
     def insert_order(self, **o) -> None:
         o["user_id"] = self.user_id
         self._store.insert_order(**o)
+
+    def adopt_history_from_same_key(self) -> dict:
+        return self._store.adopt_history_from_same_key(self.user_id)
 
     def update_order(self, order_id: str, **fields) -> None:
         self._store.update_order(order_id, user_id=self.user_id, **fields)

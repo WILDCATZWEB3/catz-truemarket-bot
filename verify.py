@@ -1981,6 +1981,177 @@ async def test_deposit_feature():
             else:
                 os.environ[k] = v
 
+async def test_migrated_user_order_sync() -> None:
+    print("\n== 12. orders.id sync across migrated Telegram accounts (same True Markets key) ==")
+    import bot
+
+    class FakeClient:
+        has_key = True
+
+        def __init__(self, orders, reports=None, fail=False):
+            self.orders, self.reports, self.fail = orders, reports or [], fail
+
+        async def list_all_orders(self, venue="cefi", max_pages=50):
+            if self.fail:
+                raise RuntimeError("exchange unavailable")
+            return [dict(o) for o in self.orders]
+
+        async def list_cefi_trade_reports(self, max_pages=100):
+            return [dict(t) for t in self.reports]
+
+        async def get_order(self, oid):
+            for o in self.orders:
+                if o["order_id"] == oid:
+                    return dict(o)
+            raise RuntimeError("not found")
+
+    def order(oid, sym, side, qty, px, status="complete"):
+        return {"order_id": oid, "asset_symbol": sym, "side": side, "type": "limit", "price": px, "qty": qty,
+                "executed_qty": qty, "executed_vwap": px, "status": status,
+                "updated_at": "2026-12-21T10:00:00.000000Z"}
+
+    OLD, NEW, OTHER = "8739180241", "9073220023", "6528543893"
+    KEY, OTHER_KEY = "ac368e6e-shared", "dc224e8c-other"
+    remote = [order("mig-1", "HOODC", "buy", "0.336", "74.36"),
+              order("mig-2", "HOODC", "sell", "0.336", "74.359"),
+              order("mig-3", "SPY", "buy", "0.027", "730.26"),
+              order("mig-new", "MSTR", "buy", "0.1", "150")]
+
+    def seed(store, with_other_key_user=False):
+        old = store.for_user(OLD)
+        for o in remote[:3]:
+            old.insert_order(id=o["order_id"], mode="live", symbol=o["asset_symbol"], side=o["side"], type="limit",
+                             price=o["price"], qty=o["qty"], status="complete", source="auto")
+            old.update_order(o["order_id"], filled_qty=o["qty"], avg_price=o["price"], liquidity="maker")
+        old.insert_cycle(mode="live", symbol="HOODC", buy_order_id="mig-1", sell_order_id="mig-2", qty="0.336",
+                         pnl="-0.000336", status="done")
+        store.save_user_key(OLD, KEY, "{}", "test-secret")
+        store.save_user_key(NEW, KEY, "{}", "test-secret")
+        if with_other_key_user:
+            store.save_user_key(OTHER, OTHER_KEY, "{}", "test-secret")
+
+    tmp = tempfile.mkdtemp(prefix="tmmig-")
+
+    # 1. Reproduce the reported crash scenario: old rows under OLD, sync as NEW with the same key.
+    store = Store(os.path.join(tmp, "a.db"))
+    seed(store)
+    eng = Engine(FakeClient(remote), store.for_user(NEW), dry_run_default=False)
+    eng.mode = "live"
+    err = None
+    try:
+        ok = await eng.sync_live_fills()
+    except Exception as exc:  # noqa: BLE001
+        ok, err = False, repr(exc)
+    check("migrated user sync does not raise UNIQUE constraint on orders.id", ok and err is None, str(err))
+    new_rows = store.for_user(NEW).list_orders(mode="live", limit=100)
+    check("old account's orders moved to the new Telegram id",
+          {r["id"] for r in new_rows} == {"mig-1", "mig-2", "mig-3", "mig-new"}, str(sorted(r["id"] for r in new_rows)))
+    check("nothing left behind under the old Telegram id", len(store.for_user(OLD).list_orders(limit=100)) == 0)
+    check("cycles moved to the new Telegram id",
+          len(store.for_user(NEW).list_cycles("live", 100)) == 1 and len(store.for_user(OLD).list_cycles("live", 100)) == 0)
+    st = store.for_user(NEW).performance_stats("live", "all")
+    check("new account stats include the full migrated history (4 fills)", st["fills"] == 4, f"fills={st['fills']}")
+    m1 = store.for_user(NEW).get_order("mig-1")
+    check("migrated rows keep their original source and liquidity", m1["source"] == "auto" and m1["liquidity"] == "maker",
+          f"{m1['source']} {m1['liquidity']}")
+    total = store.conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
+    check("no duplicate order rows created", total == 4, f"rows={total}")
+    await eng.sync_live_fills()
+    total2 = store.conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
+    check("re-running sync stays stable", total2 == 4 and store.for_user(NEW).performance_stats("live", "all")["fills"] == 4)
+
+    txt_err = None
+    try:
+        txt = await bot.volume_text(eng)
+    except Exception as exc:  # noqa: BLE001
+        txt, txt_err = "", repr(exc)
+    check("/volume works for the migrated account", txt_err is None and bool(txt), str(txt_err))
+
+    # 2. Adoption also runs when the exchange order list cannot be fetched.
+    store_f = Store(os.path.join(tmp, "f.db"))
+    seed(store_f)
+    eng_f = Engine(FakeClient(remote, fail=True), store_f.for_user(NEW), dry_run_default=False)
+    eng_f.mode = "live"
+    await eng_f.sync_live_fills()
+    check("history adopted even if the exchange order list fails",
+          len(store_f.for_user(NEW).list_orders(limit=100)) == 3 and len(store_f.for_user(NEW).list_cycles("live", 10)) == 1)
+
+    # 3. Direct insert_order of an id owned by the previous account with the same key.
+    store_d = Store(os.path.join(tmp, "d.db"))
+    seed(store_d)
+    err = None
+    try:
+        store_d.for_user(NEW).insert_order(id="mig-1", mode="live", symbol="HOODC", side="buy", type="limit",
+                                           price="74.36", qty="0.336", status="complete", source="exchange")
+    except Exception as exc:  # noqa: BLE001
+        err = repr(exc)
+    check("insert_order of a cross-user duplicate id (same key) does not raise", err is None, str(err))
+    check("insert_order claims the previous account's history", store_d.for_user(NEW).get_order("mig-1") is not None
+          and len(store_d.for_user(OLD).list_orders(limit=100)) == 0)
+
+    # 4. Same user inserting the same id twice is idempotent.
+    err = None
+    try:
+        store_d.for_user(NEW).insert_order(id="mig-1", mode="live", symbol="HOODC", side="buy", type="limit",
+                                           price="1", qty="1", status="complete")
+    except Exception as exc:  # noqa: BLE001
+        err = repr(exc)
+    row = store_d.for_user(NEW).get_order("mig-1")
+    check("insert_order of an id the same user already has is a no-op", err is None and row["price"] == "74.36",
+          f"{err} price={row['price']}")
+
+    # 5. Different True Markets key: never crash, and never take the other user's order.
+    store_o = Store(os.path.join(tmp, "o.db"))
+    seed(store_o, with_other_key_user=True)
+    eng_o = Engine(FakeClient(remote), store_o.for_user(OTHER), dry_run_default=False)
+    eng_o.mode = "live"
+    err = None
+    try:
+        ok = await eng_o.sync_live_fills()
+    except Exception as exc:  # noqa: BLE001
+        ok, err = False, repr(exc)
+    check("sync by a different-key user over existing ids does not crash", ok and err is None, str(err))
+    owners = {r["id"]: r["user_id"] for r in store_o.conn.execute("SELECT id, user_id FROM orders")}
+    check("different-key user does not take another user's orders",
+          all(owners[i] == OLD for i in ("mig-1", "mig-2", "mig-3")) and owners.get("mig-new") == OTHER, str(owners))
+    check("different-key user's own new order is still recorded", store_o.for_user(OTHER).get_order("mig-new") is not None)
+    err = None
+    try:
+        store_o.for_user(OTHER).insert_order(id="mig-2", mode="live", symbol="HOODC", side="sell", type="limit",
+                                             price="1", qty="1", status="complete")
+    except Exception as exc:  # noqa: BLE001
+        err = repr(exc)
+    owner2 = store_o.conn.execute("SELECT user_id FROM orders WHERE id='mig-2'").fetchone()[0]
+    check("direct insert of another key's order id is skipped without error", err is None and owner2 == OLD, f"{err} {owner2}")
+
+    # 6. refresh_live_order for an id stored under a different-key user does not crash.
+    class OneOrder(FakeClient):
+        pass
+    eng_r = Engine(OneOrder([remote[0]]), store_o.for_user(OTHER), dry_run_default=False)
+    eng_r.mode = "live"
+    err = None
+    try:
+        await eng_r.refresh_live_order("mig-1")
+    except Exception as exc:  # noqa: BLE001
+        err = repr(exc)
+    check("refresh_live_order tolerates an id owned by another user", err is None, str(err))
+
+    # 7. Adoption leaves settings, keys and loops alone.
+    store_s = Store(os.path.join(tmp, "s.db"))
+    seed(store_s)
+    store_s.for_user(OLD).set_setting("notify_chat_id", OLD)
+    store_s.for_user(NEW).set_setting("notify_chat_id", NEW)
+    store_s.upsert_auto_loop(OLD, "SPY", "live", "20", 30, active=0)
+    moved = store_s.adopt_history_from_same_key(NEW)
+    check("adopt reports what moved", moved["from"] == [OLD] and moved["orders"] == 3 and moved["cycles"] == 1, str(moved))
+    check("adoption keeps each account's notify chat", store_s.for_user(NEW).get_setting("notify_chat_id") == NEW
+          and store_s.for_user(OLD).get_setting("notify_chat_id") == OLD)
+    check("adoption does not move auto loops", len(store_s.list_auto_loops(user_id=OLD)) == 1)
+    check("adoption is idempotent", store_s.adopt_history_from_same_key(NEW)["from"] == [])
+    check("adoption for a user without a stored key moves nothing",
+          store_s.adopt_history_from_same_key("123")["from"] == [])
+
+
 async def main() -> int:
     test_rules()
     client = TrueMarketsClient(None)
@@ -1999,6 +2170,7 @@ async def main() -> int:
     await test_stats_dashboard_and_pnl_card()
     await test_volume_cap_30k_and_admin_analytics()
     await test_deposit_feature()
+    await test_migrated_user_order_sync()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     print(f"\n==== {passed}/{len(RESULTS)} checks passed ====")
     for n, ok, d in RESULTS:

@@ -1238,6 +1238,15 @@ async def connect_user_key_raw(application: Application, user_id: int, chat_id: 
             raise AuthError(f"True Markets rejected this API key ({type(exc).__name__}).") from exc
     canonical = json.dumps(bundle, separators=(",", ":"))
     store.save_user_key(user_id, key_id, canonical, primary_secret)
+    try:
+        # Same True Markets key previously used from another Telegram account (e.g. a migrated
+        # account): bring that account's order/cycle history over so stats stay complete.
+        moved = store.adopt_history_from_same_key(user_id)
+        if moved.get("from"):
+            log.info("user %s adopted history from %s: %d orders, %d cycles", user_id,
+                     ",".join(moved["from"]), moved["orders"], moved["cycles"])
+    except Exception as exc:  # noqa: BLE001
+        log.warning("history adoption on connect failed for user %s: %s", user_id, type(exc).__name__)
     engines: dict[int, Engine] = application.bot_data.setdefault("engines", {})
     old = engines.pop(user_id, None)
     if old is not None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sqlite3
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -305,6 +306,15 @@ class Engine:
             return ok
 
     async def _sync_live_fills_now(self) -> bool:
+        adopt = getattr(self.store, "adopt_history_from_same_key", None)
+        if callable(adopt):
+            try:
+                moved = adopt()
+                if moved and moved.get("from"):
+                    log.info("adopted history from previous Telegram id(s) %s sharing this True Markets key: "
+                             "%d orders, %d cycles", ",".join(moved["from"]), moved["orders"], moved["cycles"])
+            except Exception as exc:  # noqa: BLE001
+                log.warning("history adoption skipped: %s", exc)
         try:
             remote = await self.client.list_all_orders(venue="cefi")
         except Exception as exc:  # noqa: BLE001
@@ -337,12 +347,18 @@ class Engine:
             if local is None:
                 if filled <= 0:
                     continue
-                self.store.insert_order(id=oid, mode="live",
-                                        symbol=str(d.get("asset_symbol") or "?").upper(),
-                                        side=d.get("side", "?"), type=d.get("type", "limit"),
-                                        price=d.get("price"), qty=str(d.get("qty") or filled),
-                                        status=status, source="exchange")
+                try:
+                    self.store.insert_order(id=oid, mode="live",
+                                            symbol=str(d.get("asset_symbol") or "?").upper(),
+                                            side=d.get("side", "?"), type=d.get("type", "limit"),
+                                            price=d.get("price"), qty=str(d.get("qty") or filled),
+                                            status=status, source="exchange")
+                except sqlite3.IntegrityError as exc:
+                    log.warning("live fill sync: could not record order %s: %s", oid, exc)
                 local = self.store.get_order(oid)
+                if local is None:
+                    # The id is already stored under a different Telegram user with a different key.
+                    continue
             fields: dict = {"status": status if status != "initialized" else "pending",
                             "filled_qty": fmt(filled)}
             avg = d.get("executed_vwap")
@@ -625,10 +641,13 @@ class Engine:
             raise TradeError(f"Could not read order {order_id}: {exc}") from exc
         local = self.store.get_order(order_id) or {}
         if not local:
-            self.store.insert_order(id=order_id, mode="live", symbol=str(d.get("asset_symbol", "?")).upper(),
-                                    side=d.get("side", "?"), type=d.get("type", "limit"), price=d.get("price"),
-                                    qty=str(d.get("qty") or 0), status="pending", source="external")
-            local = self.store.get_order(order_id)
+            try:
+                self.store.insert_order(id=order_id, mode="live", symbol=str(d.get("asset_symbol", "?")).upper(),
+                                        side=d.get("side", "?"), type=d.get("type", "limit"), price=d.get("price"),
+                                        qty=str(d.get("qty") or 0), status="pending", source="external")
+            except sqlite3.IntegrityError as exc:
+                log.warning("could not record external order %s: %s", order_id, exc)
+            local = self.store.get_order(order_id) or {}
         status = d.get("status") or local.get("status") or "pending"
         filled = D(str(d.get("executed_qty") or 0))
         avg = d.get("executed_vwap")
@@ -647,7 +666,17 @@ class Engine:
             liq = fields.get("liquidity") or local.get("liquidity") or "taker"
             fields["points"] = fmt(arena_points(local.get("symbol", ""), filled * px, liq))
         self.store.update_order(order_id, **fields)
-        return self._norm_local(self.store.get_order(order_id))
+        saved = self.store.get_order(order_id)
+        if saved is None:
+            # The id is stored under another Telegram user (different key); report the exchange state
+            # without touching that user's row.
+            saved = {"id": order_id, "symbol": str(d.get("asset_symbol") or local.get("symbol") or "?").upper(),
+                     "side": d.get("side") or "?", "type": d.get("type") or "limit", "price": d.get("price"),
+                     "qty": str(d.get("qty") or 0), "filled_qty": fields["filled_qty"],
+                     "avg_price": fields.get("avg_price"), "status": fields["status"],
+                     "liquidity": fields.get("liquidity"), "mode": "live", "maker_notional": None,
+                     "points": fields.get("points")}
+        return self._norm_local(saved)
 
     async def get_order(self, order_id: str) -> dict | None:
         o = self.store.get_order(order_id)
