@@ -3977,6 +3977,226 @@ async def test_audit_regressions() -> None:
                 pass
 
 
+
+def test_postgres_adapter() -> None:
+    print("\n== PostgreSQL adapter & migration checks ==")
+    import sqlite3
+    import tempfile
+    from store import Store, _PgConn, _PgRow, translate_sql_for_postgres, _split_sql_statements
+    from migrate_to_postgres import migrate_sqlite_into_store
+
+    # 1. SQL dialect translations
+    t_ddl = translate_sql_for_postgres(
+        "CREATE TABLE IF NOT EXISTS cycles (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at REAL NOT NULL)"
+    )
+    check("PG DDL translates AUTOINCREMENT -> SERIAL and REAL -> DOUBLE PRECISION",
+          "SERIAL PRIMARY KEY" in t_ddl and "DOUBLE PRECISION" in t_ddl and "AUTOINCREMENT" not in t_ddl, t_ddl)
+
+    t_nocase_ddl = translate_sql_for_postgres("code TEXT NOT NULL UNIQUE COLLATE NOCASE")
+    check("PG DDL strips UNIQUE COLLATE NOCASE",
+          "COLLATE NOCASE" not in t_nocase_ddl and "code TEXT NOT NULL" in t_nocase_ddl, t_nocase_ddl)
+
+    t_nocase_q = translate_sql_for_postgres(
+        "SELECT user_id FROM referral_codes WHERE code=? COLLATE NOCASE", has_params=True
+    )
+    check("PG query translates code=? COLLATE NOCASE -> LOWER(code)=LOWER(%s)",
+          "LOWER(code)=LOWER(%s)" in t_nocase_q and "COLLATE" not in t_nocase_q, t_nocase_q)
+
+    t_minmax = translate_sql_for_postgres(
+        "UPDATE bot_users SET first_seen=MIN(bot_users.first_seen, excluded.first_seen), "
+        "last_seen=MAX(bot_users.last_seen, excluded.last_seen) WHERE user_id=?",
+        has_params=True,
+    )
+    check("PG translates 2-arg MIN/MAX to LEAST/GREATEST",
+          "LEAST(" in t_minmax and "GREATEST(" in t_minmax and "%s" in t_minmax, t_minmax)
+
+    t_ign = translate_sql_for_postgres(
+        "INSERT OR IGNORE INTO user_daily_activity(user_id, day, interactions) VALUES(?,?,?)",
+        has_params=True,
+    )
+    check("PG translates INSERT OR IGNORE -> ON CONFLICT DO NOTHING",
+          t_ign.startswith("INSERT INTO") and "ON CONFLICT DO NOTHING" in t_ign and t_ign.count("%s") == 3, t_ign)
+
+    t_rep = translate_sql_for_postgres(
+        "INSERT OR REPLACE INTO settings(key, value) VALUES('analytics_backfill_v1', ?)",
+        has_params=True,
+    )
+    check("PG translates INSERT OR REPLACE -> ON CONFLICT(key) DO UPDATE",
+          t_rep.startswith("INSERT INTO") and "ON CONFLICT(key) DO UPDATE SET value=excluded.value" in t_rep, t_rep)
+
+    t_cyc = translate_sql_for_postgres(
+        "INSERT INTO cycles(user_id, mode, symbol, status, created_at) VALUES(?,?,?,?,?)",
+        has_params=True,
+    )
+    check("PG appends RETURNING id to INSERT INTO cycles",
+          t_cyc.endswith("RETURNING id") and t_cyc.count("%s") == 5, t_cyc)
+
+    t_like = translate_sql_for_postgres(
+        "SELECT COUNT(*) FROM settings WHERE key LIKE 'u:%:live_confirmed' AND value=?",
+        has_params=True,
+    )
+    check("PG escapes literal % to %% when params are present while translating ? to %s",
+          "'u:%%:live_confirmed'" in t_like and "value=%s" in t_like, t_like)
+
+    t_q_lit = translate_sql_for_postgres("SELECT '?' AS q, value FROM settings WHERE key=?", has_params=True)
+    check("PG preserves '?' inside single-quoted string literals",
+          "'?' AS q" in t_q_lit and "key=%s" in t_q_lit, t_q_lit)
+
+    # 2. _PgRow dual indexing (int + str + dict)
+    row = _PgRow(["user_id", "count"], ("9073220023", 42))
+    check("_PgRow supports positional index, key lookup, and dict()",
+          row[0] == "9073220023" and row[1] == 42 and row["user_id"] == "9073220023"
+          and dict(row) == {"user_id": "9073220023", "count": 42})
+
+    # 3. _PgConn schema validation & URL normalization + fake PG driver end-to-end Store check
+    bad_schema_rejected = False
+    try:
+        _PgConn("postgres://u:p@host/db", pg_schema="bad;DROP TABLE users", connect_fn=lambda u: None)
+    except ValueError:
+        bad_schema_rejected = True
+    check("_PgConn rejects invalid PG_SCHEMA identifier", bad_schema_rejected)
+
+    seen_urls: list[str] = []
+    seen_sql: list[str] = []
+
+    class FakePgCursor:
+        def __init__(self, state):
+            self._state = state
+            self.description = None
+            self.rowcount = 0
+            self._rows = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params=None):
+            seen_sql.append(sql)
+            # Verify no SQLite-only syntax leaked into Postgres
+            low = sql.lower()
+            assert "autoincrement" not in low, f"Leaked AUTOINCREMENT: {sql}"
+            assert "collate nocase" not in low, f"Leaked COLLATE NOCASE: {sql}"
+            assert "insert or replace" not in low, f"Leaked INSERT OR REPLACE: {sql}"
+            assert "insert or ignore" not in low, f"Leaked INSERT OR IGNORE: {sql}"
+            assert "pragma " not in low, f"Leaked PRAGMA: {sql}"
+            if "information_schema.columns" in low:
+                self.description = [("name",)]
+                tbl = params[0] if params else ""
+                self._rows = [(c,) for c in self._state["cols"].get(tbl, [])]
+            elif "returning id" in low:
+                self._state["seq"] += 1
+                self.description = [("id",)]
+                self._rows = [(self._state["seq"],)]
+                self.rowcount = 1
+            elif low.startswith("select 1 from settings"):
+                self.description = [("one",)]
+                self._rows = [(1,)]
+            elif low.startswith("select value from settings"):
+                self.description = [("value",)]
+                k = params[0] if params else ""
+                v = self._state["settings"].get(k)
+                self._rows = [(v,)] if v is not None else []
+            elif low.startswith("insert into settings"):
+                if params and len(params) == 2:
+                    self._state["settings"][params[0]] = params[1]
+                self.rowcount = 1
+            else:
+                self.description = None
+                self._rows = []
+                self.rowcount = 1
+
+        def fetchall(self):
+            return list(self._rows)
+
+    class FakePgDriverConn:
+        def __init__(self, state):
+            self._state = state
+            self.closed = False
+
+        def cursor(self):
+            return FakePgCursor(self._state)
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    fake_state = {
+        "seq": 10,
+        "settings": {},
+        "cols": {
+            "orders": ["id", "user_id", "maker_notional", "requote_count"],
+            "cycles": ["id", "user_id", "requote_count", "spread_bps"],
+            "auto_loops": ["user_id", "symbol", "rotate_top_n", "current_symbol"],
+            "user_preferences": [
+                "user_id", "inventory_skew_enabled", "menu_layout",
+                "menu_buttons_json", "quick_sizes_json", "auto_rotate_top_n",
+            ],
+        },
+    }
+
+    def fake_connect(url):
+        seen_urls.append(url)
+        return FakePgDriverConn(fake_state)
+
+    pg_store = Store(database_url="postgres://user:pass@dpg-test/db", pg_schema="truemarket", pg_connect_fn=fake_connect)
+    try:
+        pg_store.set_setting("hello", "world")
+        got = pg_store.get_setting("hello")
+        cid = pg_store.insert_cycle(mode="dry", symbol="BTC", status="complete", user_id="42")
+        ust = pg_store.for_user("42")
+        check("Store(database_url=...) normalizes postgres:// -> postgresql:// and sets backend='postgres'",
+              pg_store.backend == "postgres" and ust.backend == "postgres"
+              and seen_urls[0].startswith("postgresql://"), str(seen_urls))
+        check("Store PG mode creates schema, sets search_path, reads/writes settings, returns cycle id via RETURNING id",
+              got == "world" and cid == 11
+              and any("CREATE SCHEMA IF NOT EXISTS truemarket" in s for s in seen_sql)
+              and any("SET search_path TO truemarket, public" in s for s in seen_sql)
+              and any("idx_referral_codes_code_lower" in s for s in seen_sql),
+              f"got={got} cid={cid}")
+    finally:
+        pg_store.close()
+
+    # 4. migrate_sqlite_into_store merges two SQLite DBs cleanly and is idempotent on re-run
+    with tempfile.TemporaryDirectory() as td:
+        s1 = Store(os.path.join(td, "db1.db"))
+        s2 = Store(os.path.join(td, "db2.db"))
+        dst = Store(os.path.join(td, "dst.db"))
+        try:
+            s1.record_user_activity("100", username="alice", ts=1700000000.0)
+            s1.insert_order(id="ord-1", mode="live", symbol="BTC", side="buy", type="limit",
+                            price="100", qty="1", filled_qty="1", avg_price="100", status="complete",
+                            user_id="100", created_at=1700000000.0, updated_at=1700000000.0)
+            s1.insert_cycle(mode="live", symbol="BTC", buy_order_id="ord-1", status="complete",
+                            user_id="100", created_at=1700000010.0)
+
+            s2.record_user_activity("200", username="bob", ts=1700010000.0)
+            s2.set_referral_code("100", "Catzcook")
+            s2.record_referral("200", "Catzcook")
+            s2.insert_order(id="ord-2", mode="live", symbol="ETH", side="buy", type="limit",
+                            price="50", qty="2", filled_qty="2", avg_price="50", status="complete",
+                            user_id="200", created_at=1700010000.0, updated_at=1700010000.0)
+            s2.insert_cycle(mode="live", symbol="ETH", buy_order_id="ord-2", status="complete",
+                            user_id="200", created_at=1700010010.0)
+
+            c1 = migrate_sqlite_into_store([s1.path, s2.path], dst)
+            c2 = migrate_sqlite_into_store([s1.path, s2.path], dst)
+            check("migrate_sqlite_into_store merges 2 DBs without cycle ID collisions and is idempotent",
+                  c1["orders"] == 2 and c1["cycles"] == 2 and c1["referral_codes"] == 1
+                  and c1["referrals"] == 1 and c1 == c2,
+                  f"c1={c1} c2={c2}")
+        finally:
+            s1.close()
+            s2.close()
+            dst.close()
+
+
 async def main() -> int:
     test_rules()
     client = TrueMarketsClient(None)
@@ -4004,6 +4224,7 @@ async def main() -> int:
     test_health_server()
     test_bot_token_env_aliases()
     await test_audit_regressions()
+    test_postgres_adapter()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     print(f"\n==== {passed}/{len(RESULTS)} checks passed ====")
     for n, ok, d in RESULTS:

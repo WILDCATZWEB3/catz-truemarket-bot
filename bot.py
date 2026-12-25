@@ -4072,8 +4072,11 @@ async def remember_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def build_engine() -> tuple[Engine, Store, TrueMarketsClient]:
+    database_url = os.environ.get("DATABASE_URL", "").strip() or None
     db_path = os.environ.get("DB_PATH", os.path.join(BASE_DIR, "truemarket.db"))
-    store = Store(db_path)
+    store = Store(db_path, database_url=database_url)
+    log.info("Storage backend initialized: %s%s", store.backend,
+             f" (schema={store.pg_schema})" if store.pg_schema else "")
     auth = None
     try:
         loaded = load_key_from_env()
@@ -4107,6 +4110,7 @@ def start_health_server(engine: Engine, port: int | None = None) -> ThreadingHTT
                 "mode": engine.mode,
                 "public_mode": is_public_mode(),
                 "dry_run_default": env_bool("DRY_RUN", True),
+                "storage": getattr(engine.store, "backend", "sqlite"),
             }).encode("utf-8")
 
         def do_GET(self):

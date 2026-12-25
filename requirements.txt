@@ -5,3 +5,4 @@ truemarkets>=0.4.0
 websockets
 pillow>=10
 qrcode>=7
+psycopg[binary]>=3.2.0

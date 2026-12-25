@@ -16,6 +16,307 @@ from decimal import Decimal
 from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
+import os
+
+try:
+    import psycopg
+    _PG_INTEGRITY_ERROR: tuple[type[BaseException], ...] = (psycopg.IntegrityError,)
+    _PG_RECONNECT_ERRORS: tuple[type[BaseException], ...] = (psycopg.OperationalError, psycopg.InterfaceError)
+except ImportError:  # pragma: no cover - sqlite-only environment
+    psycopg = None  # type: ignore[assignment]
+    _PG_INTEGRITY_ERROR = ()
+    _PG_RECONNECT_ERRORS = ()
+
+_INTEGRITY_ERRORS: tuple[type[BaseException], ...] = (sqlite3.IntegrityError,) + _PG_INTEGRITY_ERROR
+
+_PG_TABLE_PKS: dict[str, tuple[str, ...]] = {
+    "orders": ("id",),
+    "cycles": ("id",),
+    "settings": ("key",),
+    "users": ("user_id",),
+    "bot_users": ("user_id",),
+    "user_daily_activity": ("user_id", "day"),
+    "auto_loops": ("user_id", "symbol"),
+    "referral_codes": ("user_id",),
+    "referrals": ("referred_user_id",),
+    "user_preferences": ("user_id",),
+}
+
+_PG_SCHEMA_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+class _PgRow(dict):
+    """Dict-like row that also supports integer indexing (row[0]) like sqlite3.Row."""
+
+    def __init__(self, columns: list[str], values: tuple):
+        super().__init__(zip(columns, values))
+        self._values = values
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return self._values[key]
+        return super().__getitem__(key)
+
+
+def _split_sql_statements(script: str) -> list[str]:
+    """Split a multi-statement SQL script on semicolons outside single-quoted literals and -- comments."""
+    stmts: list[str] = []
+    buf: list[str] = []
+    in_quote = False
+    i = 0
+    n = len(script)
+    while i < n:
+        ch = script[i]
+        if in_quote:
+            buf.append(ch)
+            if ch == "'":
+                if i + 1 < n and script[i + 1] == "'":
+                    buf.append(script[i + 1])
+                    i += 2
+                    continue
+                in_quote = False
+            i += 1
+            continue
+        if ch == "-" and i + 1 < n and script[i + 1] == "-":
+            while i < n and script[i] != "\n":
+                i += 1
+            continue
+        if ch == "'":
+            in_quote = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ";":
+            stmt = "".join(buf).strip()
+            if stmt:
+                stmts.append(stmt)
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        stmts.append(tail)
+    return stmts
+
+
+def _replace_outside_quotes(sql: str, fn) -> str:
+    """Apply transform function fn(segment) only to parts of SQL outside single-quoted string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    start = 0
+    in_quote = False
+    while i < n:
+        ch = sql[i]
+        if in_quote:
+            if ch == "'":
+                if i + 1 < n and sql[i + 1] == "'":
+                    i += 2
+                    continue
+                out.append(sql[start : i + 1])
+                start = i + 1
+                in_quote = False
+            i += 1
+        else:
+            if ch == "'":
+                if i > start:
+                    out.append(fn(sql[start:i]))
+                start = i
+                in_quote = True
+            i += 1
+    if start < n:
+        out.append(sql[start:] if in_quote else fn(sql[start:]))
+    return "".join(out)
+
+
+def translate_sql_for_postgres(sql: str, *, has_params: bool = False) -> str:
+    """Translate SQLite-dialect SQL used by Store into PostgreSQL-compatible SQL."""
+    s = sql.strip()
+    if not s:
+        return s
+
+    # DDL translations
+    s = re.sub(r"\bINTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b", "SERIAL PRIMARY KEY", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bUNIQUE\s+COLLATE\s+NOCASE\b", "", s, flags=re.IGNORECASE)
+
+    # Case-insensitive equality: WHERE code=? COLLATE NOCASE -> WHERE LOWER(code)=LOWER(?)
+    s = re.sub(
+        r"\b([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*\?\s+COLLATE\s+NOCASE\b",
+        r"LOWER(\1)=LOWER(?)",
+        s,
+        flags=re.IGNORECASE,
+    )
+
+    # REAL -> DOUBLE PRECISION (Postgres REAL is 32-bit float4, insufficient for Unix timestamps)
+    s = _replace_outside_quotes(s, lambda seg: re.sub(r"\bREAL\b", "DOUBLE PRECISION", seg, flags=re.IGNORECASE))
+
+    # 2-arg scalar MIN(a, b) / MAX(a, b) -> LEAST(a, b) / GREATEST(a, b)
+    s = _replace_outside_quotes(
+        s,
+        lambda seg: re.sub(r"\bMIN\s*\(([^(),]+,\s*[^(),]+)\)", r"LEAST(\1)", seg, flags=re.IGNORECASE),
+    )
+    s = _replace_outside_quotes(
+        s,
+        lambda seg: re.sub(r"\bMAX\s*\(([^(),]+,\s*[^(),]+)\)", r"GREATEST(\1)", seg, flags=re.IGNORECASE),
+    )
+
+    # INSERT OR IGNORE INTO ... -> INSERT INTO ... ON CONFLICT DO NOTHING
+    if re.match(r"^INSERT\s+OR\s+IGNORE\s+INTO\b", s, flags=re.IGNORECASE):
+        s = re.sub(r"^INSERT\s+OR\s+IGNORE\s+INTO\b", "INSERT INTO", s, count=1, flags=re.IGNORECASE)
+        if not re.search(r"\bON\s+CONFLICT\b", s, flags=re.IGNORECASE):
+            s = s.rstrip(";") + " ON CONFLICT DO NOTHING"
+
+    # INSERT OR REPLACE INTO table(cols) VALUES(...) -> ON CONFLICT(pk) DO UPDATE SET ...
+    m_rep = re.match(
+        r"^INSERT\s+OR\s+REPLACE\s+INTO\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]+)\)",
+        s,
+        flags=re.IGNORECASE,
+    )
+    if m_rep:
+        tbl = m_rep.group(1).lower()
+        cols = [c.strip() for c in m_rep.group(2).split(",")]
+        pks = _PG_TABLE_PKS.get(tbl, (cols[0],))
+        non_pk = [c for c in cols if c not in pks]
+        s = re.sub(r"^INSERT\s+OR\s+REPLACE\s+INTO\b", "INSERT INTO", s, count=1, flags=re.IGNORECASE)
+        if non_pk:
+            updates = ", ".join(f"{c}=excluded.{c}" for c in non_pk)
+            s = s.rstrip(";") + f" ON CONFLICT({', '.join(pks)}) DO UPDATE SET {updates}"
+        else:
+            s = s.rstrip(";") + f" ON CONFLICT({', '.join(pks)}) DO NOTHING"
+
+    # INSERT INTO cycles(...) -> RETURNING id so cur.lastrowid works
+    if re.match(r"^INSERT\s+INTO\s+cycles\b", s, flags=re.IGNORECASE) and not re.search(
+        r"\bRETURNING\b", s, flags=re.IGNORECASE
+    ):
+        s = s.rstrip(";") + " RETURNING id"
+
+    # Escape literal '%' when params are present (psycopg parses %s placeholders), then replace '?' -> '%s'
+    if has_params:
+        s = s.replace("%", "%%")
+    s = _replace_outside_quotes(s, lambda seg: seg.replace("?", "%s"))
+    return s
+
+
+class _PgCursor:
+    """Thin cursor wrapper matching sqlite3.Cursor (fetchone, fetchall, iteration, rowcount, lastrowid)."""
+
+    def __init__(self, rows: list[_PgRow], rowcount: int, lastrowid: int | None = None):
+        self._rows = rows
+        self._idx = 0
+        self.rowcount = rowcount
+        self.lastrowid = lastrowid
+
+    def fetchone(self) -> _PgRow | None:
+        if self._idx >= len(self._rows):
+            return None
+        r = self._rows[self._idx]
+        self._idx += 1
+        return r
+
+    def fetchall(self) -> list[_PgRow]:
+        rest = self._rows[self._idx :]
+        self._idx = len(self._rows)
+        return rest
+
+    def __iter__(self):
+        return iter(self.fetchall())
+
+
+class _PgConn:
+    """PostgreSQL connection wrapper exposing sqlite3.Connection's interface with auto-reconnect."""
+
+    def __init__(self, database_url: str, *, pg_schema: str | None = None, connect_fn=None):
+        url = database_url.strip()
+        if url.startswith("postgres://"):
+            url = "postgresql://" + url[len("postgres://") :]
+        self._url = url
+        schema = (pg_schema if pg_schema is not None else os.environ.get("PG_SCHEMA", "")).strip()
+        if schema and not _PG_SCHEMA_NAME_RE.match(schema):
+            raise ValueError(f"Invalid PG_SCHEMA name: {schema!r}")
+        self._schema = schema or None
+        self._connect_fn = connect_fn
+        self._conn = None
+        self._connect()
+
+    def _connect(self) -> None:
+        if self._connect_fn is not None:
+            self._conn = self._connect_fn(self._url)
+        else:
+            if psycopg is None:
+                raise RuntimeError("psycopg[binary] is required when DATABASE_URL is set")
+            self._conn = psycopg.connect(
+                self._url,
+                autocommit=False,
+                keepalives=1,
+                keepalives_idle=30,
+                keepalives_interval=10,
+                keepalives_count=5,
+            )
+        if self._schema:
+            with self._conn.cursor() as cur:
+                cur.execute(f"CREATE SCHEMA IF NOT EXISTS {self._schema}")
+                cur.execute(f"SET search_path TO {self._schema}, public")
+            self._conn.commit()
+
+    def _ensure_conn(self) -> None:
+        if self._conn is None or getattr(self._conn, "closed", False):
+            self._connect()
+
+    def _run_once(self, pg_sql: str, params: tuple | list | None) -> _PgCursor:
+        self._ensure_conn()
+        with self._conn.cursor() as cur:
+            if params:
+                cur.execute(pg_sql, params)
+            else:
+                cur.execute(pg_sql)
+            rows: list[_PgRow] = []
+            lastrowid: int | None = None
+            if cur.description is not None:
+                cols = [d[0] for d in cur.description]
+                raw_rows = cur.fetchall()
+                rows = [_PgRow(cols, tuple(r)) for r in raw_rows]
+                if rows and "id" in rows[-1] and re.search(r"\bRETURNING\s+id\b", pg_sql, re.IGNORECASE):
+                    try:
+                        lastrowid = int(rows[-1]["id"])
+                    except (TypeError, ValueError):
+                        lastrowid = None
+            return _PgCursor(rows, cur.rowcount if cur.rowcount is not None else 0, lastrowid=lastrowid)
+
+    def execute(self, sql: str, params: tuple | list = ()) -> _PgCursor:
+        has_params = bool(params)
+        pg_sql = translate_sql_for_postgres(sql, has_params=has_params)
+        try:
+            return self._run_once(pg_sql, params if has_params else None)
+        except _PG_RECONNECT_ERRORS:
+            try:
+                if self._conn is not None:
+                    self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+            self._connect()
+            return self._run_once(pg_sql, params if has_params else None)
+
+    def executescript(self, script: str) -> None:
+        for stmt in _split_sql_statements(script):
+            self.execute(stmt)
+
+    def commit(self) -> None:
+        if self._conn is not None and not getattr(self._conn, "closed", False):
+            self._conn.commit()
+
+    def rollback(self) -> None:
+        if self._conn is not None and not getattr(self._conn, "closed", False):
+            self._conn.rollback()
+
+    def close(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            finally:
+                self._conn = None
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS orders (
@@ -416,32 +717,69 @@ def _live_fill_notional(o) -> Decimal:
 
 
 class Store:
-    def __init__(self, path: str | Path):
-        self.path = str(path)
-        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+    def __init__(
+        self,
+        path: str | Path | None = None,
+        *,
+        database_url: str | None = None,
+        pg_schema: str | None = None,
+        pg_connect_fn=None,
+    ):
         self._lock = threading.RLock()
-        self.conn = sqlite3.connect(self.path, check_same_thread=False, timeout=30)
-        self.conn.row_factory = sqlite3.Row
-        with self._lock:
-            self.conn.execute("PRAGMA journal_mode=WAL")
-            self.conn.execute("PRAGMA synchronous=NORMAL")
-            self.conn.executescript(SCHEMA)
-            self._migrate()
-            self.conn.commit()
+        url = (database_url or "").strip()
+        if not url and path is not None and str(path).startswith(("postgres://", "postgresql://")):
+            url = str(path).strip()
+        elif not url and path is None:
+            url = os.environ.get("DATABASE_URL", "").strip()
+
+        if url:
+            self.backend = "postgres"
+            self.path = "postgres"
+            self.pg_schema = (pg_schema if pg_schema is not None else os.environ.get("PG_SCHEMA", "")).strip() or None
+            self.conn = _PgConn(url, pg_schema=self.pg_schema, connect_fn=pg_connect_fn)
+            with self._lock:
+                self.conn.executescript(SCHEMA)
+                self._migrate()
+                self.conn.commit()
+        else:
+            if path is None:
+                raise ValueError("Store requires either a SQLite file path or DATABASE_URL")
+            self.backend = "sqlite"
+            self.path = str(path)
+            self.pg_schema = None
+            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+            self.conn = sqlite3.connect(self.path, check_same_thread=False, timeout=30)
+            self.conn.row_factory = sqlite3.Row
+            with self._lock:
+                self.conn.execute("PRAGMA journal_mode=WAL")
+                self.conn.execute("PRAGMA synchronous=NORMAL")
+                self.conn.executescript(SCHEMA)
+                self._migrate()
+                self.conn.commit()
+
+    def _table_columns(self, table: str) -> set[str]:
+        if self.backend == "postgres":
+            rows = self.conn.execute(
+                "SELECT column_name AS name FROM information_schema.columns "
+                "WHERE table_schema = current_schema() AND table_name = ?",
+                (table,),
+            ).fetchall()
+            return {str(r["name"]) for r in rows}
+        return {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})").fetchall()}
 
     def _migrate(self) -> None:
         for tbl in ("orders", "cycles"):
-            cols = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+            cols = self._table_columns(tbl)
             if "user_id" not in cols:
                 self.conn.execute(f"ALTER TABLE {tbl} ADD COLUMN user_id TEXT NOT NULL DEFAULT '0'")
-        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(orders)").fetchall()}
+        cols = self._table_columns("orders")
         if "maker_notional" not in cols:
             self.conn.execute("ALTER TABLE orders ADD COLUMN maker_notional TEXT")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_orders_user_mode ON orders(user_id, mode, created_at)")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_cycles_user_mode ON cycles(user_id, mode, id)")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_activity_day ON user_daily_activity(day)")
         self._backfill_user_activity()
-        loop_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(auto_loops)").fetchall()}
+        loop_cols = self._table_columns("auto_loops")
         if "rotate_top_n" not in loop_cols:
             self.conn.execute("ALTER TABLE auto_loops ADD COLUMN rotate_top_n INTEGER NOT NULL DEFAULT 0")
         if "current_symbol" not in loop_cols:
@@ -449,14 +787,19 @@ class Store:
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_auto_loops_active ON auto_loops(active, user_id)")
         if "requote_count" not in cols:
             self.conn.execute("ALTER TABLE orders ADD COLUMN requote_count INTEGER NOT NULL DEFAULT 0")
-        cyc_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(cycles)").fetchall()}
+        cyc_cols = self._table_columns("cycles")
         if "requote_count" not in cyc_cols:
             self.conn.execute("ALTER TABLE cycles ADD COLUMN requote_count INTEGER NOT NULL DEFAULT 0")
         if "spread_bps" not in cyc_cols:
             self.conn.execute("ALTER TABLE cycles ADD COLUMN spread_bps TEXT")
         self.conn.executescript(REFERRAL_SCHEMA)
+        if self.backend == "postgres":
+            self.conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_referral_codes_code_lower "
+                "ON referral_codes (LOWER(code))"
+            )
         self.conn.executescript(PREFERENCES_SCHEMA)
-        pref_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(user_preferences)").fetchall()}
+        pref_cols = self._table_columns("user_preferences")
         if "inventory_skew_enabled" not in pref_cols:
             self.conn.execute("ALTER TABLE user_preferences ADD COLUMN inventory_skew_enabled INTEGER NOT NULL DEFAULT 1")
         if "menu_layout" not in pref_cols:
@@ -639,7 +982,7 @@ class Store:
                 self.conn.execute(f"INSERT INTO orders({cols}) VALUES({','.join('?' * len(o))})", tuple(o.values()))
                 self.conn.commit()
                 return
-            except sqlite3.IntegrityError as exc:
+            except _INTEGRITY_ERRORS as exc:
                 self.conn.rollback()
                 if "orders.id" not in str(exc) or o.get("id") is None:
                     raise
@@ -922,7 +1265,7 @@ class Store:
                     (uid, code, now, now))
                 self.conn.commit()
                 return code
-            except sqlite3.IntegrityError:
+            except _INTEGRITY_ERRORS:
                 self.conn.rollback()
                 row = self.conn.execute("SELECT code FROM referral_codes WHERE user_id=?", (uid,)).fetchone()
                 if row:
@@ -964,7 +1307,7 @@ class Store:
                 self.conn.execute("UPDATE referral_codes SET code=?, updated_at=? WHERE user_id=?",
                                   (c, time.time(), uid))
                 self.conn.commit()
-            except sqlite3.IntegrityError:
+            except _INTEGRITY_ERRORS:
                 self.conn.rollback()
                 raise ReferralCodeError(f'"{c}" is already taken. Please choose a different code.') from None
         return c
@@ -1004,7 +1347,7 @@ class Store:
                     "INSERT INTO referrals(referred_user_id, referrer_user_id, code_used, created_at) VALUES(?,?,?,?)",
                     (uid, referrer, used, time.time()))
                 self.conn.commit()
-            except sqlite3.IntegrityError:
+            except _INTEGRITY_ERRORS:
                 self.conn.rollback()
                 existing = self.conn.execute("SELECT referrer_user_id FROM referrals WHERE referred_user_id=?",
                                              (uid,)).fetchone()
@@ -1566,6 +1909,10 @@ class UserStore:
     def __init__(self, store: Store, user_id: str):
         self._store = store
         self.user_id = str(user_id)
+
+    @property
+    def backend(self) -> str:
+        return self._store.backend
 
     def _k(self, key: str) -> str:
         return f"u:{self.user_id}:{key}"
