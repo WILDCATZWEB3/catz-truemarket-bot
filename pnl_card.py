@@ -5,7 +5,6 @@ Only aggregate trading performance is drawn, never private account identifiers.
 from __future__ import annotations
 
 import io
-import os
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path

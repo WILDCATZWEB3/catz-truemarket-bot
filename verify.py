@@ -3799,6 +3799,178 @@ def test_bot_token_env_aliases() -> None:
                 os.environ[n] = saved[n]
 
 
+
+
+async def test_audit_regressions() -> None:
+    print("\n== 21. Code audit regressions ==")
+    import bot as bot_mod
+    from engine import AutoJob
+
+    # 1. rules.maker_price handles sub-tick ask_d <= tick without crashing
+    tiny_tick = D("0.0000000001")
+    px_tiny = rules.maker_price("buy", None, tiny_tick, tiny_tick)
+    check("maker_price buy handles ask <= tick without RuleError", px_tiny > 0, str(px_tiny))
+
+    # 2. Engine.limits() clamps max_vol to $30,000 even from legacy DB or env var
+    tmp_db = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp_db.close()
+    saved_env_vol = os.environ.get("MAX_DAILY_VOLUME_USD")
+    try:
+        st = Store(tmp_db.name)
+        ust = st.for_user("77001")
+        cl = TrueMarketsClient(None)
+        eng = Engine(cl, ust, dry_run_default=True)
+        ust.set_setting("limit_max_vol", "50000")
+        check("limits() clamps legacy DB limit_max_vol > $30,000 to $30,000",
+              eng.limits()["max_vol"] == rules.MAX_DAILY_VOLUME_CAP, str(eng.limits()["max_vol"]))
+        ust.set_setting("limit_max_vol", "")
+        os.environ["MAX_DAILY_VOLUME_USD"] = "99999"
+        check("limits() clamps env MAX_DAILY_VOLUME_USD > $30,000 to $30,000",
+              eng.limits()["max_vol"] == rules.MAX_DAILY_VOLUME_CAP, str(eng.limits()["max_vol"]))
+        ust.set_setting("limit_max_order", "-5")
+        check("limits() falls back to default when stored limit is non-positive",
+              eng.limits()["max_order"] > 0, str(eng.limits()["max_order"]))
+
+        # 3. _auto_sell with 0 available base balance does NOT spam retries and clears stale position_qty
+        place_calls = 0
+        async def fake_avail(sym, side):
+            return D("0") if side == "sell" else D("1000")
+        async def fake_place(*args, **kwargs):
+            nonlocal place_calls
+            place_calls += 1
+            raise AssertionError("place should not be called when available sell balance is 0")
+        orig_avail, orig_place = eng.available, eng.place
+        eng.available = fake_avail  # type: ignore[assignment]
+        eng.place = fake_place  # type: ignore[assignment]
+        try:
+            job = AutoJob("QQQ", D("20"), 1.0, 1, strategy="maker", position_qty=D("0.036"), buy_price=D("500"))
+            scur, serr = await eng._auto_sell(job, D("0.036"), D("500"))
+            check("_auto_sell aborts cleanly with 0 place() calls when base balance is 0",
+                  scur is None and place_calls == 0, f"place_calls={place_calls} err={serr}")
+            check("_auto_sell clears stale job.position_qty to 0 when reconciled empty",
+                  job.position_qty == D("0"), f"pos={job.position_qty}")
+        finally:
+            eng.available = orig_avail  # type: ignore[assignment]
+            eng.place = orig_place  # type: ignore[assignment]
+
+        # 4. place(..., closing=True) is NOT blocked by daily volume cap (never strands open position)
+        ust.set_setting("limit_max_vol", "10")
+        ust.set_setting("limit_max_order", "10")
+        st.insert_order(id="dry-buy-close-1", mode="dry", symbol="NVDA", side="buy", type="limit",
+                        price="100", qty="0.2", filled_qty="0.2", avg_price="100", status="complete",
+                        source="auto", user_id="77001")
+        async def fake_asset(sym):
+            return {"id": "a1", "symbol": sym, "tradeable": True, "order_types": ["limit", "market"]}
+        async def fake_quote(sym):
+            return {"bid": D("100"), "ask": D("100.1"), "mid": D("100.05"), "source": "book"}
+        eng.arena_asset = fake_asset  # type: ignore[assignment]
+        eng.quote = fake_quote  # type: ignore[assignment]
+        closed_ord = await eng.place("NVDA", "sell", "limit", qty=D("0.2"), source="auto", closing=True, post_only=False)
+        check("closing=True sell succeeds even when max_order/max_vol caps are exceeded",
+              closed_ord["side"] == "sell" and closed_ord["qty"] == D("0.2"), str(closed_ord.get("status")))
+
+        # 5. set:alerts:recap_now callback works without NameError
+        st.set_setting("owner_id", "77001")
+        class DummyMsg:
+            def __init__(self, text=""):
+                self.text = text
+                self.document = None
+                self.replies = []
+                self.deleted = False
+            async def reply_text(self, text, **kw):
+                self.replies.append((text, kw))
+            async def delete(self):
+                self.deleted = True
+        class DummyChat:
+            def __init__(self, cid=77001):
+                self.id = cid
+                self.type = "private"
+                self.sent = []
+            async def send_message(self, text, **kw):
+                self.sent.append((text, kw))
+        class DummyUser:
+            def __init__(self, uid=77001):
+                self.id = uid
+                self.username = "tester"
+                self.first_name = "Test"
+        class DummyQuery:
+            def __init__(self, data, msg):
+                self.data = data
+                self.message = msg
+                self.edits = []
+                self.answered = []
+            async def answer(self, text=""):
+                self.answered.append(text)
+            async def edit_message_text(self, text, **kw):
+                self.edits.append((text, kw))
+        class DummyApp:
+            def __init__(self, store_obj, owner_eng):
+                self.bot_data = {"store": store_obj, "owner_engine": owner_eng, "engines": {77001: owner_eng}}
+        class DummyCtx:
+            def __init__(self, app):
+                self.application = app
+                self.user_data = {}
+                self.args = []
+        class DummyUpdate:
+            def __init__(self, uid, text="", cb_data=None):
+                self.effective_user = DummyUser(uid)
+                self.effective_chat = DummyChat(uid)
+                self.effective_message = DummyMsg(text)
+                self.callback_query = DummyQuery(cb_data, self.effective_message) if cb_data is not None else None
+
+        app = DummyApp(st, eng)
+        ctx = DummyCtx(app)
+        upd_recap = DummyUpdate(77001, cb_data="set:alerts:recap_now")
+        await bot_mod.on_callback(upd_recap, ctx)
+        recap_out = upd_recap.callback_query.edits[-1][0] if upd_recap.callback_query.edits else ""
+        check("set:alerts:recap_now renders daily recap without NameError",
+              "Daily Recap" in recap_out or "Recap" in recap_out, recap_out[:80])
+
+        # 6. lock callback rejects non-owner when owner_id is already set
+        saved_allowed = os.environ.pop("ALLOWED_TELEGRAM_USER_IDS", None)
+        saved_owner_env = os.environ.pop("OWNER_TELEGRAM_USER_ID", None)
+        try:
+            upd_lock = DummyUpdate(99999, cb_data="lock")
+            await bot_mod.on_callback(upd_lock, ctx)
+            lock_out = upd_lock.callback_query.edits[-1][0] if upd_lock.callback_query.edits else ""
+            check("lock callback refuses non-owner hijack when owner_id already set",
+                  "already locked" in lock_out.lower() and st.get_setting("owner_id") == "77001", lock_out)
+        finally:
+            if saved_allowed is not None:
+                os.environ["ALLOWED_TELEGRAM_USER_IDS"] = saved_allowed
+            if saved_owner_env is not None:
+                os.environ["OWNER_TELEGRAM_USER_ID"] = saved_owner_env
+
+        # 7. ReplyKeyboard button (e.g. 🛑 Stop) still works while awaiting_key=True and clears awaiting_key
+        ctx.user_data["awaiting_key"] = True
+        upd_stop = DummyUpdate(77001, text="🛑 Stop")
+        await bot_mod.on_key_message(upd_stop, ctx)
+        check("ReplyKeyboard 🛑 Stop executes even when awaiting_key=True and clears awaiting_key",
+              ctx.user_data.get("awaiting_key") is False and not upd_stop.effective_message.deleted
+              and len(upd_stop.effective_message.replies) > 0)
+
+        # 8. Unrelated callback clears awaiting_referral_code and awaiting_key
+        ctx.user_data["awaiting_referral_code"] = True
+        ctx.user_data["awaiting_key"] = True
+        upd_lim = DummyUpdate(77001, cb_data="limits")
+        await bot_mod.on_callback(upd_lim, ctx)
+        check("on_callback clears awaiting_referral_code and awaiting_key on unrelated buttons",
+              ctx.user_data.get("awaiting_referral_code") is False and ctx.user_data.get("awaiting_key") is False)
+
+        await cl.close()
+        st.close()
+    finally:
+        if saved_env_vol is None:
+            os.environ.pop("MAX_DAILY_VOLUME_USD", None)
+        else:
+            os.environ["MAX_DAILY_VOLUME_USD"] = saved_env_vol
+        for ext in ("", "-wal", "-shm"):
+            try:
+                os.unlink(tmp_db.name + ext)
+            except FileNotFoundError:
+                pass
+
+
 async def main() -> int:
     test_rules()
     client = TrueMarketsClient(None)
@@ -3825,6 +3997,7 @@ async def main() -> int:
     await test_settings_hub_and_custom_buttons()
     test_health_server()
     test_bot_token_env_aliases()
+    await test_audit_regressions()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     print(f"\n==== {passed}/{len(RESULTS)} checks passed ====")
     for n, ok, d in RESULTS:

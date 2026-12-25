@@ -209,7 +209,16 @@ class Engine:
             env = os.environ.get({"max_order": "MAX_ORDER_USD", "max_vol": "MAX_DAILY_VOLUME_USD",
                                   "max_loss": "MAX_DAILY_LOSS_USD"}[k])
             saved = self.store.get_setting("limit_" + k)
-            out[k] = D(saved) if saved else (D(env) if env else v)
+            raw = saved if saved else (env if env else None)
+            try:
+                val = D(raw) if raw else v
+                if not val.is_finite() or val <= 0:
+                    val = v
+            except Exception:  # noqa: BLE001
+                val = v
+            if k == "max_vol" and val > rules.MAX_DAILY_VOLUME_CAP:
+                val = rules.MAX_DAILY_VOLUME_CAP
+            out[k] = val
         return out
 
     def set_limit(self, name: str, value: Decimal) -> None:
@@ -720,8 +729,8 @@ class Engine:
                         skew=eff_skew,
                     )
                     price_basis = "maker bid" if side == "buy" else "maker ask"
-                    if applied_skew and applied_skew.get("bias") != "neutral":
-                        extra = applied_skew["buy_extra_ticks"] if side == "buy" else applied_skew["sell_extra_ticks"]
+                    if eff_skew and eff_skew.get("bias") != "neutral":
+                        extra = eff_skew["buy_extra_ticks"] if side == "buy" else eff_skew["sell_extra_ticks"]
                         if extra > 0:
                             price_basis += f" (skew +{extra}t)"
                         else:
@@ -759,7 +768,8 @@ class Engine:
         if problems:
             raise TradeError("; ".join(problems))
         notional = qty * ref
-        await self.check_safety(notional, symbol, "manual" if closing else source)
+        if not closing:
+            await self.check_safety(notional, symbol, source)
 
         if side == "buy":
             avail = await (warm[1] if len(warm) > 1 else self.available(symbol, "buy"))
@@ -1472,8 +1482,9 @@ class Engine:
                                                 buy_price=fmt(buy_px), status="sell_failed")
                         reason = f"sell failed: {sell_err}"
                         alert_kind = "sell_failed"
-                        await self.say(f"{tag}⚠️ {sym} auto stopped: resumed position sell failed ({sell_err}). "
-                                       f"You still hold about {fmt(job.position_qty or filled)} {sym}. Check /positions.")
+                        hold_note = (f"You still hold about {fmt(job.position_qty)} {sym}. Check /positions."
+                                     if job.position_qty > 0 else f"Available {sym} balance is 0 (already closed or dust).")
+                        await self.say(f"{tag}⚠️ {sym} auto stopped: resumed position sell failed ({sell_err}). {hold_note}")
                         break
                     sell_px = scur["avg_price"] or scur["price"] or await self.live_price(sym)
                     sold = scur["filled_qty"]
@@ -1620,8 +1631,9 @@ class Engine:
                                             buy_price=fmt(buy_px), status="sell_failed")
                     reason = f"sell failed: {sell_err}"
                     alert_kind = "sell_failed"
-                    await self.say(f"{tag}⚠️ {sym} auto stopped: sell failed ({sell_err}). You still hold about "
-                                   f"{fmt(job.position_qty or filled)} {sym}. Check /positions.")
+                    hold_note = (f"You still hold about {fmt(job.position_qty)} {sym}. Check /positions."
+                                 if job.position_qty > 0 else f"Available {sym} balance is 0 (already closed or dust).")
+                    await self.say(f"{tag}⚠️ {sym} auto stopped: sell failed ({sell_err}). {hold_note}")
                     break
                 sell_px = scur["avg_price"] or scur["price"] or await self.live_price(sym)
                 sold = scur["filled_qty"]
@@ -1701,14 +1713,16 @@ class Engine:
         def dust(x: Decimal) -> bool:
             return x <= 0 or x * buy_px < D("1.00") or rules.round_qty(x, buy_px, "floor") <= 0
 
-        async def sell_qty() -> Decimal:
+        async def sell_qty() -> tuple[Decimal, Decimal | None]:
             try:
                 avail = await self.available(sym, "sell")
             except Exception:  # noqa: BLE001
-                return remaining
-            if D(0) < avail < remaining:
-                return avail
-            return remaining
+                return remaining, None
+            if avail <= 0 or dust(avail):
+                return D(0), max(avail, D(0))
+            if avail < remaining:
+                return avail, avail
+            return remaining, avail
 
         def take(cur: dict | None, kind: str) -> None:
             nonlocal filled_total, proceeds, remaining, last_id, maker_notional, taker_notional, sell_points
@@ -1731,10 +1745,25 @@ class Engine:
                 plan.append(("limit", True))
         plan.extend([("limit", False), ("limit", False), ("limit", False), ("market", False), ("market", False)])
 
+        settle_checked = False
+        reconciled_empty = False
         for kind, is_maker in plan:
             if dust(remaining) or job.shutdown_requested:
                 break
-            q = await sell_qty()
+            q, avail_seen = await sell_qty()
+            if q <= 0:
+                if filled_total > 0:
+                    remaining = D(0)
+                    break
+                if not settle_checked and not job.shutdown_requested:
+                    settle_checked = True
+                    await asyncio.sleep(1.5)
+                    q, avail_seen = await sell_qty()
+                if q <= 0:
+                    reconciled_empty = True
+                    err = f"no available {sym} balance to sell (available {fmt(avail_seen or D(0))})"
+                    log.warning("auto sell %s aborted: %s", sym, err)
+                    break
             try:
                 sell = await self.place(sym, "sell", kind, qty=q, source="auto", closing=True, post_only=is_maker)
                 if sell.get("inventory_skew") is not None:
@@ -1742,6 +1771,14 @@ class Engine:
             except TradeError as exc:
                 err = str(exc)
                 log.warning("auto sell %s(maker=%s) %s failed: %s", kind, is_maker, sym, err)
+                if "Insufficient " in err:
+                    _, avail_now = await sell_qty()
+                    if avail_now is not None and (avail_now <= 0 or dust(avail_now)):
+                        if filled_total > 0:
+                            remaining = D(0)
+                        else:
+                            reconciled_empty = True
+                        break
                 await asyncio.sleep(1 if is_maker else 2)
                 continue
             if is_maker:
@@ -1765,7 +1802,7 @@ class Engine:
                         pass
             take(cur, "maker limit" if is_maker else kind)
         if filled_total <= 0:
-            job.position_qty = qty
+            job.position_qty = D(0) if reconciled_empty else qty
             return None, err or "sell order did not fill"
         job.position_qty = D(0) if dust(remaining) else remaining
         liq = "maker" if taker_notional == 0 and maker_notional > 0 else ("taker" if maker_notional == 0 else "mixed")

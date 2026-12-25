@@ -156,11 +156,12 @@ def maker_price(side: str, bid: Decimal | None, ask: Decimal | None, ref: Decima
             px = round_price(max(ref - tick, tick), "buy")
         if ask_d is not None and px >= ask_d:
             tick = bucket_for(ask_d).tick
-            candidate = round_price(ask_d - tick, "buy")
-            if candidate >= ask_d:
-                candidate = ask_d - tick
-            if candidate > 0:
-                px = round_price(candidate, "buy")
+            if ask_d > tick:
+                candidate = round_price(ask_d - tick, "buy")
+                if candidate >= ask_d:
+                    candidate = ask_d - tick
+                if candidate > 0:
+                    px = round_price(candidate, "buy")
         if spread_ticks > 0:
             tick = bucket_for(px).tick
             stepped = px - tick * int(spread_ticks)

@@ -30,7 +30,6 @@ from store import (
     DEFAULT_MENU_LAYOUT,
     MENU_BUTTON_LABELS,
     MENU_CORE_BUTTONS,
-    MENU_LAYOUT_PRESETS,
     MENU_OPTIONAL_BUTTONS,
     Store,
 )
@@ -1520,9 +1519,9 @@ async def on_key_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     if not msg or not update.effective_user or not update.effective_chat:
         return
-    awaiting = bool(context.user_data.get("awaiting_key"))
-    if not awaiting and await handle_reply_keyboard_button(update, context):
+    if await handle_reply_keyboard_button(update, context):
         return
+    awaiting = bool(context.user_data.get("awaiting_key"))
     if not awaiting and await handle_settings_text(update, context):
         return
     if not awaiting and await handle_withdraw_text(update, context):
@@ -3286,6 +3285,7 @@ async def handle_reply_keyboard_button(update: Update, context: ContextTypes.DEF
     if not action:
         return False
     clear_settings_input(context)
+    context.user_data["awaiting_key"] = False
     context.user_data["awaiting_referral_code"] = False
     clear_withdraw(context)
     dispatch = {
@@ -3318,6 +3318,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.answer(f"⏳ Selling {data0[3:]}…")
         elif data0 == "positions":
             await q.answer("🔄 Refreshing…")
+        elif data0.startswith("arot:g:"):
+            await q.answer("⏳ Starting Auto-Rotate…")
         elif data0.startswith(("b:", "s50:", "sa:", "ms:", "ag:")):
             await q.answer("⏳ Placing order…")
         else:
@@ -3327,7 +3329,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard(update, context):
         return
     # Double-tap protection: ignore an identical trade tap repeated within 3 seconds.
-    if data0.startswith(("b:", "s50:", "sa:", "ms:", "ag:", "ps:")) and update.effective_user:
+    if data0.startswith(("b:", "s50:", "sa:", "ms:", "ag:", "arot:g:", "ps:")) and update.effective_user:
         taps = context.application.bot_data.setdefault("recent_taps", {})
         key = (update.effective_user.id, data0)
         now = time.monotonic()
@@ -3348,6 +3350,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             clear_withdraw(context)
         if not data.startswith("set:"):
             clear_settings_input(context)
+        if not data.startswith("referral:"):
+            context.user_data["awaiting_referral_code"] = False
+        if data != "connect":
+            context.user_data["awaiting_key"] = False
         if data == "menu":
             context.user_data["awaiting_key"] = False
             context.user_data["awaiting_referral_code"] = False
@@ -3541,8 +3547,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if allowed_ids_from_env():
                 await reply(update, "Access is controlled by ALLOWED_TELEGRAM_USER_IDS.", menu)
             else:
-                store.set_setting("owner_id", str(update.effective_user.id))
-                await reply(update, f"🔒 Locked to user ID <code>{update.effective_user.id}</code>.", menu)
+                existing_owner = owner_user_id(store)
+                if existing_owner is not None and existing_owner != update.effective_user.id:
+                    await reply(update, "⛔ Bot is already locked to the owner.", menu)
+                else:
+                    store.set_setting("owner_id", str(update.effective_user.id))
+                    await reply(update, f"🔒 Locked to user ID <code>{update.effective_user.id}</code>.", menu)
         elif data.startswith("lb:"):
             parts = data.split(":")
             uid = update.effective_user.id
@@ -3780,7 +3790,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     text, kb = settings_alerts_view(store, uid)
                     await reply(update, text, kb)
                 elif sub == "recap_now":
-                    recap_txt = await daily_recap_text(engine)
+                    recap_txt, _ = build_daily_recap_text(store, uid, active_loops=len(engine.auto_status()))
                     await reply(update, recap_txt, InlineKeyboardMarkup([
                         [InlineKeyboardButton("⬅️ Alerts & Privacy", callback_data="set:alerts"),
                          InlineKeyboardButton("⬅️ Back to Settings", callback_data="set:main")],
@@ -4050,8 +4060,15 @@ async def remember_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         eng.store.set_setting("notify_chat_id", str(update.effective_chat.id))
     text = (update.effective_message.text or "") if update.effective_message else ""
     cmd = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
-    if cmd and cmd != "/withdraw":
-        clear_withdraw(context)
+    if cmd:
+        if cmd != "/withdraw":
+            clear_withdraw(context)
+        if cmd != "/settings":
+            clear_settings_input(context)
+        if cmd != "/referral":
+            context.user_data["awaiting_referral_code"] = False
+        if cmd != "/connect":
+            context.user_data["awaiting_key"] = False
 
 
 def build_engine() -> tuple[Engine, Store, TrueMarketsClient]:
@@ -4088,6 +4105,8 @@ def start_health_server(engine: Engine, port: int | None = None) -> ThreadingHTT
                 "bot": "truemarketorderbot",
                 "ok": True,
                 "mode": engine.mode,
+                "public_mode": is_public_mode(),
+                "dry_run_default": env_bool("DRY_RUN", True),
             }).encode("utf-8")
 
         def do_GET(self):
