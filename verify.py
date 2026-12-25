@@ -1654,6 +1654,333 @@ async def test_volume_cap_30k_and_admin_analytics():
     st2.close()
     st3.close()
 
+
+async def test_deposit_feature():
+    print("\n== 13. Deposit feature (/deposit, addresses, QR, status) ==")
+    import re
+    import bot
+    import deposit
+    from engine import Engine
+    from tmclient import TrueMarketsClient, TMError
+
+    SOL_ADDR = "SoLTestMainWa11etAddr1111111111111111111111"
+    EVM_ADDR = "0x1111111111111111111111111111111111111111"
+    STRAT_SOL = "StratSoLWa11etAddr222222222222222222222222"
+    setup = {"id": "u", "wallets": [
+        {"name": "main", "provider": "turnkey", "addresses": [
+            {"chain": "solana", "address": SOL_ADDR, "settlement_authority": True},
+            {"chain": "evm", "address": EVM_ADDR, "settlement_authority": True}]},
+        {"name": "strategies", "provider": "turnkey", "addresses": [
+            {"chain": "solana", "address": STRAT_SOL},
+            {"chain": "evm", "address": "0x2222222222222222222222222222222222222222"}]},
+    ]}
+    catalog = [
+        {"symbol": "PYUSD", "chain": "solana", "venue": "defi", "stable": True, "is_active": True, "address": "PYUSDmint"},
+        {"symbol": "USDC", "chain": "arbitrum", "venue": "defi", "stable": True, "is_active": True, "address": "0xusdcarb"},
+        {"symbol": "USDC", "chain": None, "venue": "cefi", "stable": True, "is_active": True, "address": None},
+        {"symbol": "USDC", "chain": "hypercore-spot", "venue": "defi", "stable": True, "is_active": True, "address": "USDC"},
+        {"symbol": "USDC", "chain": "base", "venue": "defi", "stable": True, "is_active": True, "address": "0xusdcbase"},
+        {"symbol": "USDC", "chain": "solana", "venue": "defi", "stable": True, "is_active": True, "address": "USDCmint"},
+        {"symbol": "USDG", "chain": "robinhood", "venue": "defi", "stable": True, "is_active": True, "address": "0xusdg"},
+        {"symbol": "UUSD", "chain": "solana", "venue": "defi", "stable": True, "is_active": True, "address": "UUSDmint"},
+        {"symbol": "OLDUSD", "chain": "base", "venue": "defi", "stable": True, "is_active": False, "address": "0xold"},
+        {"symbol": "NVDAC", "chain": "solana", "venue": "defi", "stable": False, "is_active": True, "address": "NVDA"},
+        {"symbol": "USDC", "chain": "solana", "venue": "defi", "stable": True, "is_active": True, "address": "USDCmint"},
+    ]
+
+    # ---- no hardcoded addresses ----
+    src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "deposit.py")).read()
+    src_bot = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot.py")).read()
+    addr_re = re.compile(r"0x[0-9a-fA-F]{40}|\b[1-9A-HJ-NP-Za-km-z]{32,44}\b")
+    check("deposit.py contains no hardcoded wallet/contract address", not addr_re.search(src), str(addr_re.findall(src)[:3]))
+    dep_section = src_bot[src_bot.find("# ---------------- deposit ----------------"):src_bot.find("# ---------------- callbacks ----------------")]
+    check("bot.py deposit section contains no hardcoded address", dep_section and not addr_re.search(dep_section))
+
+    # ---- helpers ----
+    addrs = deposit.main_wallet_addresses(setup)
+    check("main_wallet_addresses returns main wallet solana + evm only",
+          addrs.get("solana", {}).get("address") == SOL_ADDR and addrs.get("evm", {}).get("address") == EVM_ADDR
+          and STRAT_SOL not in json.dumps(addrs), str(addrs))
+    check("main_wallet_addresses handles empty/missing setup",
+          deposit.main_wallet_addresses({}) == {} and deposit.main_wallet_addresses({"wallets": None}) == {})
+    opts = deposit.deposit_options(setup, catalog)
+    ids = [deposit.option_id(o) for o in opts]
+    check("deposit options = active defi stablecoins on supported networks (no cefi/hypercore/inactive/non-stable/dupes)",
+          ids == ["solana:USDC", "solana:PYUSD", "solana:UUSD", "base:USDC", "arbitrum:USDC", "robinhood:USDG"], str(ids))
+    by_id = {deposit.option_id(o): o for o in opts}
+    check("Solana options use the main Solana address",
+          all(by_id[i]["address"] == SOL_ADDR and by_id[i]["family"] == "solana" for i in ids if i.startswith("solana:")))
+    check("EVM options (Base/Arbitrum/Robinhood) use the main EVM address",
+          all(by_id[i]["address"] == EVM_ADDR and by_id[i]["family"] == "evm" for i in ("base:USDC", "arbitrum:USDC", "robinhood:USDG")))
+    check("strategies wallet address never used as a deposit address", all(o["address"] != STRAT_SOL for o in opts))
+    check("token contract comes from the catalog", by_id["base:USDC"]["token_contract"] == "0xusdcbase")
+    sol_only = {"wallets": [{"name": "main", "addresses": [{"chain": "solana", "address": SOL_ADDR}]}]}
+    check("no EVM address -> no EVM deposit options",
+          [deposit.option_id(o) for o in deposit.deposit_options(sol_only, catalog)] == ["solana:USDC", "solana:PYUSD", "solana:UUSD"])
+    check("no main wallet -> no deposit options", deposit.deposit_options({"wallets": []}, catalog) == [])
+    check("empty catalog -> no deposit options (nothing invented)", deposit.deposit_options(setup, []) == [])
+    check("find_option finds by id and returns None for unknown",
+          deposit.find_option(opts, "base:USDC") is by_id["base:USDC"] and deposit.find_option(opts, "eth:USDC") is None)
+    check("chain labels", deposit.chain_label("robinhood") == "Robinhood Chain" and deposit.chain_label("solana") == "Solana"
+          and deposit.chain_label("some-new-chain") == "Some New Chain")
+
+    txs = [
+        {"type": "order", "asset_flow": "in", "status": "completed", "asset_symbol": "MSTR", "qty": "1"},
+        {"type": "transfer", "asset_flow": "in", "status": "completed", "asset_symbol": "USDC", "qty": "13.5",
+         "created_at": "2026-12-22T09:51:25Z", "transfer": {"direction": "in", "to": SOL_ADDR, "chain": "solana", "status": "completed"}},
+        {"type": "transfer", "asset_flow": "out", "status": "completed", "asset_symbol": "USDC", "qty": "25",
+         "transfer": {"direction": "out", "to": "SomeoneElse", "chain": "solana"}},
+        {"type": "transfer", "asset_flow": "in", "status": "completed", "asset_symbol": "USDC", "qty": "9",
+         "transfer": {"direction": "in", "to": STRAT_SOL, "chain": "solana"}},
+        {"type": "transfer", "asset_flow": "in", "status": "completed", "asset_symbol": "SPAM", "qty": "999",
+         "transfer": {"direction": "in", "to": SOL_ADDR, "chain": "solana", "suspected_spam": True}},
+        {"type": "received_transfer", "asset_flow": "in", "status": "completed", "qty": None, "asset_symbol": None,
+         "created_at": "2026-12-21T10:00:00Z",
+         "received_transfer": {"to_address": EVM_ADDR.upper().replace("0X", "0x"), "chain": "base", "token_symbol": "USDC", "amount": "4.25"}},
+        {"type": "received_transfer", "asset_flow": "in", "status": "completed",
+         "received_transfer": {"to_address": "0x9999999999999999999999999999999999999999", "chain": "base", "token_symbol": "USDC", "amount": "7"}},
+        {"type": "ramp", "asset_flow": "out", "status": "failed", "ramp": {"direction": "offramp"}},
+    ]
+    deps = deposit.incoming_deposits(txs, addrs, limit=10)
+    check("incoming_deposits keeps only incoming transfers to the user's own main addresses",
+          [(d["symbol"], str(d["qty"]), d["chain"]) for d in deps] == [("USDC", "13.5", "solana"), ("USDC", "4.25", "base")],
+          str([(d["symbol"], str(d["qty"]), d["chain"]) for d in deps]))
+    check("incoming_deposits respects limit", len(deposit.incoming_deposits(txs * 3, addrs, limit=2)) == 2)
+    bals = deposit.stable_balances([
+        {"symbol": "MSTR", "venue": "cefi", "stable": False, "total": "3", "available": "3"},
+        {"symbol": "USDC", "venue": "cefi", "stable": True, "total": "46.8", "available": "46.8"},
+        {"symbol": "PYUSD", "chain": "solana", "venue": "defi", "stable": True, "total": "0", "available": "0"},
+        {"symbol": "USDG", "chain": "robinhood", "venue": "defi", "total": "0.5", "available": "0.5"},
+    ])
+    check("stable_balances lists non-zero stablecoins only", [b["symbol"] for b in bals] == ["USDC", "USDG"], str(bals))
+
+    png = deposit.qr_png(SOL_ADDR)
+    check("qr_png returns a PNG image", png[:8] == b"\x89PNG\r\n\x1a\n" and len(png) > 500, str(len(png)))
+    try:
+        import cv2
+        import numpy as np
+        img = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR)
+        val, _, _ = cv2.QRCodeDetector().detectAndDecode(img)
+        check("QR code decodes back to the exact deposit address", val == SOL_ADDR, val)
+    except ImportError:
+        from PIL import Image
+        import io as _io
+        im = Image.open(_io.BytesIO(png))
+        check("QR PNG is square and readable by PIL", im.size[0] == im.size[1] and im.size[0] >= 200, str(im.size))
+
+    # ---- tmclient deposit methods (stubbed HTTP, records requests) ----
+    class Resp:
+        def __init__(self, payload):
+            self.payload = payload
+            self.calls = []
+
+    calls = []
+    c = TrueMarketsClient(None)
+
+    async def fake_request(method, path, *, auth=False, params=None, json_body=None, retries=2):
+        calls.append((method, path, auth, dict(params or {})))
+        if path == "/v1/account/me/trading":
+            return setup
+        if path == "/v1/gateway/assets":
+            return {"data": catalog}
+        if path == "/v1/gateway/transactions":
+            t = (params or {}).get("type")
+            if t == "transfer":
+                return {"data": [x for x in txs if x["type"] == "transfer"]}
+            if t == "ramp":
+                return {"data": [x for x in txs if x["type"] == "ramp"]}
+            return {"data": [x for x in txs if x["type"] == "order"]}
+        return {}
+
+    c._request = fake_request
+    got = await c.trading_setup()
+    check("trading_setup calls GET /v1/account/me/trading authenticated",
+          got == setup and calls[-1][:3] == ("GET", "/v1/account/me/trading", True), str(calls[-1]))
+    got = await c.crypto_assets()
+    check("crypto_assets calls GET /v1/gateway/assets?asset_class=crypto",
+          got == catalog and calls[-1][1] == "/v1/gateway/assets" and calls[-1][3].get("asset_class") == "crypto", str(calls[-1]))
+    n = len(calls)
+    await c.crypto_assets()
+    check("crypto_assets caches the public catalog", len(calls) == n)
+    got = await c.transactions(limit=50, types=["transfer"])
+    check("transactions(types=['transfer']) sends a single type=transfer param",
+          calls[-1][1] == "/v1/gateway/transactions" and calls[-1][2] is True
+          and calls[-1][3] == {"limit": 50, "type": "transfer"} and all(x["type"] == "transfer" for x in got), str(calls[-1]))
+    n = len(calls)
+    got = await c.transactions(limit=50, types=["transfer", "ramp"])
+    sent = [cl[3].get("type") for cl in calls[n:]]
+    check("transactions with several types fetches each separately (API rejects lists) and merges",
+          sent == ["transfer", "ramp"] and {x["type"] for x in got} == {"transfer", "ramp"}, str(sent))
+    got = await c.transactions(limit=50)
+    check("transactions without types sends no type param", "type" not in calls[-1][3])
+    await c.close()
+
+    # ---- bot handlers ----
+    class Sent:
+        items: list = []
+        photos: list = []
+
+    class Msg:
+        async def reply_text(self, text, reply_markup=None, parse_mode=None):
+            Sent.items.append((text, reply_markup))
+
+    class Chat:
+        type = "private"
+
+        def __init__(self, cid):
+            self.id = cid
+
+        async def send_photo(self, photo=None, caption=None, parse_mode=None, reply_markup=None, filename=None):
+            data = photo.getvalue() if hasattr(photo, "getvalue") else photo
+            Sent.photos.append((data, caption, reply_markup, filename))
+
+    class Q:
+        def __init__(self, data):
+            self.data = data
+
+        async def answer(self, *a, **k):
+            return None
+
+        async def edit_message_text(self, text, reply_markup=None, parse_mode=None):
+            Sent.items.append((text, reply_markup))
+
+    class Upd:
+        def __init__(self, uid, data=None):
+            self.callback_query = Q(data) if data else None
+            self.effective_message = Msg()
+            self.effective_user = type("Usr", (), {"id": uid, "username": None, "first_name": None})()
+            self.effective_chat = Chat(uid)
+
+    def ctx_for(app, args=None):
+        return type("Ctx", (), {"args": args or [], "application": app, "user_data": {}})()
+
+    def cbs(kb):
+        return [b.callback_data for row in kb.inline_keyboard for b in row] if kb is not None else []
+
+    saved = {k: os.environ.get(k) for k in ("OWNER_TELEGRAM_USER_ID", "PUBLIC_MODE")}
+    os.environ["OWNER_TELEGRAM_USER_ID"] = "8739180241"
+    os.environ["PUBLIC_MODE"] = "true"
+    tmp = tempfile.mkdtemp(prefix="tmdeposit-")
+    try:
+        st = Store(os.path.join(tmp, "d.db"))
+        eng = Engine(TrueMarketsClient(None), st.for_user(8739180241), dry_run_default=True)
+        app = bot.build_app("123456:DEPOSIT-TEST", eng, st)
+        cmds = set()
+        for group in app.handlers.values():
+            for h in group:
+                if hasattr(h, "commands"):
+                    cmds |= set(h.commands)
+        check("/deposit command registered", "deposit" in bot.COMMANDS and "deposit" in cmds)
+        check("💰 Deposit button in main menu", "deposit" in cbs(bot.main_menu(owner=False)))
+
+        # keyless user guard
+        keyless = 5550001
+        for label, data in (("/deposit", None), ("deposit button", "deposit"), ("dep: option", "dep:solana:USDC"),
+                            ("depqr: QR", "depqr:solana:USDC"), ("depstatus", "depstatus")):
+            Sent.items, Sent.photos = [], []
+            if data is None:
+                await bot.cmd_deposit(Upd(keyless), ctx_for(app))
+            else:
+                await bot.on_callback(Upd(keyless, data), ctx_for(app))
+            text, kb = Sent.items[-1] if Sent.items else ("", None)
+            check(f"keyless user: {label} asks to connect API key and shows no address",
+                  "Connect your True Markets API key" in text and "connect" in cbs(kb)
+                  and SOL_ADDR not in text and not Sent.photos, text[:100])
+
+        # connected user with stubbed live API
+        uid = 5550002
+        ueng = Engine(TrueMarketsClient(None), st.for_user(uid), dry_run_default=True)
+        ueng.client.auth = object()  # marks the client as keyed without any real key material
+        tx_calls = []
+
+        async def u_setup():
+            return setup
+
+        async def u_catalog(max_age=300):
+            return catalog
+
+        async def u_balances():
+            return [{"symbol": "USDC", "chain": "solana", "venue": "defi", "stable": True, "total": "7.6", "available": "7.6"}]
+
+        async def u_txs(limit=50, types=None):
+            tx_calls.append(types)
+            if types == ["transfer"]:
+                return [x for x in txs if x["type"] == "transfer"]
+            return [x for x in txs if x["type"] == "order"]
+
+        ueng.client.trading_setup = u_setup
+        ueng.client.crypto_assets = u_catalog
+        ueng.client.balances = u_balances
+        ueng.client.transactions = u_txs
+        app.bot_data.setdefault("engines", {})[uid] = ueng
+
+        Sent.items = []
+        await bot.cmd_deposit(Upd(uid), ctx_for(app))
+        text, kb = Sent.items[-1]
+        check("/deposit shows the user's own Solana and EVM main addresses",
+              SOL_ADDR in text and EVM_ADDR in text and STRAT_SOL not in text, text[:200])
+        check("/deposit lists every live deposit option button",
+              {"dep:solana:USDC", "dep:solana:PYUSD", "dep:solana:UUSD", "dep:base:USDC", "dep:arbitrum:USDC",
+               "dep:robinhood:USDG", "depstatus", "menu"} <= set(cbs(kb)), str(cbs(kb)))
+        Sent.items = []
+        await bot.on_callback(Upd(uid, "deposit"), ctx_for(app))
+        check("deposit menu button shows the same deposit screen", SOL_ADDR in Sent.items[-1][0])
+
+        Sent.items = []
+        await bot.on_callback(Upd(uid, "dep:base:USDC"), ctx_for(app))
+        text, kb = Sent.items[-1]
+        check("dep:base:USDC shows the EVM address, network warning and QR button",
+              EVM_ADDR in text and SOL_ADDR not in text and "Base" in text and "wrong network" in text
+              and "0xusdcbase" in text and "depqr:base:USDC" in cbs(kb), text[:200])
+        Sent.items = []
+        await bot.on_callback(Upd(uid, "dep:solana:PYUSD"), ctx_for(app))
+        text = Sent.items[-1][0]
+        check("dep:solana:PYUSD shows the Solana address", SOL_ADDR in text and "PYUSD" in text and EVM_ADDR not in text, text[:200])
+        Sent.items = []
+        await bot.on_callback(Upd(uid, "dep:eth:USDC"), ctx_for(app))
+        check("unknown deposit option falls back to the deposit menu",
+              "isn't available" in Sent.items[-1][0] and SOL_ADDR in Sent.items[-1][0], Sent.items[-1][0][:120])
+
+        Sent.items, Sent.photos = [], []
+        await bot.on_callback(Upd(uid, "depqr:arbitrum:USDC"), ctx_for(app))
+        photo_ok = bool(Sent.photos) and Sent.photos[-1][0][:8] == b"\x89PNG\r\n\x1a\n" and EVM_ADDR in (Sent.photos[-1][1] or "")
+        check("depqr sends a PNG QR photo captioned with the exact address", photo_ok,
+              str([(len(p[0]), p[3]) for p in Sent.photos]))
+
+        Sent.items = []
+        await bot.on_callback(Upd(uid, "depstatus"), ctx_for(app))
+        text, kb = Sent.items[-1]
+        check("depstatus requests the transfer feed (not the order-dominated unfiltered feed)", tx_calls[-1] == ["transfer"], str(tx_calls))
+        check("depstatus lists balances and real incoming deposits only",
+              "7.6" in text and "+13.5 USDC on Solana" in text and "SPAM" not in text and "+25" not in text
+              and "depstatus" in cbs(kb), text[:300])
+
+        # API failure is reported, not replaced with a made-up address
+        async def boom():
+            raise TMError("GET /v1/account/me/trading failed: HTTP 503")
+
+        ueng.client.trading_setup = boom
+        Sent.items = []
+        await bot.cmd_deposit(Upd(uid), ctx_for(app))
+        check("deposit API error shows an error, no address", "Couldn't load" in Sent.items[-1][0] and "0x" not in Sent.items[-1][0],
+              Sent.items[-1][0][:120])
+
+        async def no_wallet():
+            return {"wallets": []}
+
+        ueng.client.trading_setup = no_wallet
+        Sent.items = []
+        await bot.cmd_deposit(Upd(uid), ctx_for(app))
+        check("account without a main wallet gets a clear notice", "didn't return a wallet address" in Sent.items[-1][0],
+              Sent.items[-1][0][:120])
+        st.close()
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
 async def main() -> int:
     test_rules()
     client = TrueMarketsClient(None)
@@ -1671,6 +1998,7 @@ async def main() -> int:
     await test_owner_byo_key_connect()
     await test_stats_dashboard_and_pnl_card()
     await test_volume_cap_30k_and_admin_analytics()
+    await test_deposit_feature()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     print(f"\n==== {passed}/{len(RESULTS)} checks passed ====")
     for n, ok, d in RESULTS:

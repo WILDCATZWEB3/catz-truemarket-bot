@@ -27,6 +27,7 @@ from engine import Engine, TradeError, maker_share, to_dec, usd
 from rules import D, fmt
 from store import Store
 import pnl_card
+import deposit
 from tmauth import AuthError, TrueMarketsAuth, load_key_from_env, parse_key_bundle
 from tmclient import ARENA_SYMBOLS, LOW_LIQ_SYMBOLS, TMError, TrueMarketsClient
 
@@ -202,6 +203,7 @@ def main_menu(engine: Engine | None = None, owner: bool = True, admin: bool | No
          InlineKeyboardButton("🔥 10× books", callback_data="m:10x")],
         [InlineKeyboardButton("📑 Orders", callback_data="orders"),
          InlineKeyboardButton("💰 Balance", callback_data="balance")],
+        [InlineKeyboardButton("💰 Deposit", callback_data="deposit")],
         [InlineKeyboardButton("📦 Positions", callback_data="positions"),
          InlineKeyboardButton("📊 Volume", callback_data="volume")],
         [InlineKeyboardButton("📈 Stats", callback_data="stats"),
@@ -1439,6 +1441,176 @@ async def cmd_analytics(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await reply(update, analytics_text(store, view), analytics_keyboard(view))
 
 
+# ---------------- deposit ----------------
+DEPOSIT_CONNECT_TEXT = ("💰 <b>Deposit</b>\n\n🔑 Connect your True Markets API key first so I can load "
+                        "<b>your own</b> deposit addresses from True Markets.\nTap <b>🔑 Connect API Key</b> "
+                        "or send /connect.")
+
+
+async def load_deposit_options(engine: Engine) -> tuple[dict, list[dict]]:
+    setup = await engine.client.trading_setup()
+    try:
+        catalog = await engine.client.crypto_assets()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("crypto catalog unavailable for deposit: %s", type(exc).__name__)
+        catalog = []
+    return setup, deposit.deposit_options(setup, catalog)
+
+
+def deposit_menu_view(setup: dict, opts: list[dict]) -> tuple[str, InlineKeyboardMarkup]:
+    addrs = deposit.main_wallet_addresses(setup)
+    lines = ["💰 <b>Deposit to True Markets</b>", "",
+             "Pick the asset and network you want to send. You'll get <b>your own</b> deposit address, "
+             "the same one shown on app.truemarkets.co.", ""]
+    if addrs.get("solana"):
+        lines += ["<b>Solana address</b>", f"<code>{esc(addrs['solana']['address'])}</code>"]
+    if addrs.get("evm"):
+        lines += ["<b>EVM address</b> (same on every EVM chain)", f"<code>{esc(addrs['evm']['address'])}</code>"]
+    if not opts:
+        lines += ["", "⚠️ No deposit networks were returned right now. Tap Refresh to try again."]
+    lines += ["", "⚠️ Match the network to the address. Tokens sent on the wrong network can be lost."]
+    rows = []
+    row = []
+    for o in opts:
+        oid = deposit.option_id(o)
+        row.append(InlineKeyboardButton(f"{o['symbol']} · {deposit.chain_label(o['chain'])}",
+                                        callback_data=f"dep:{oid}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([InlineKeyboardButton("🔄 Check Deposits", callback_data="depstatus"),
+                 InlineKeyboardButton("🏠 Menu", callback_data="menu")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+def deposit_option_view(o: dict) -> tuple[str, InlineKeyboardMarkup]:
+    oid = deposit.option_id(o)
+    net = deposit.chain_label(o["chain"])
+    fam = "Solana" if o["family"] == "solana" else "EVM"
+    lines = [f"💰 <b>Deposit {esc(o['symbol'])} on {esc(net)}</b>", "",
+             f"Send only <b>{esc(o['symbol'])}</b> on the <b>{esc(net)}</b> network to your {fam} address:",
+             "", f"<code>{esc(o['address'])}</code>", "<i>Tap the address to copy it.</i>"]
+    if o.get("token_contract"):
+        lines += ["", f"Token contract on {esc(net)}: <code>{esc(o['token_contract'])}</code>"]
+    lines += ["", f"⚠️ Send only {esc(o['symbol'])} on {esc(net)}. Tokens sent on the wrong network can be lost.",
+              "Your balance updates once the network confirms the transfer. "
+              "Tap <b>🔄 Check Deposits</b> to see it arrive."]
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📱 QR Code", callback_data=f"depqr:{oid}"),
+         InlineKeyboardButton("🔄 Check Deposits", callback_data="depstatus")],
+        [InlineKeyboardButton("⬅️ Deposit options", callback_data="deposit"),
+         InlineKeyboardButton("🏠 Menu", callback_data="menu")],
+    ])
+    return "\n".join(lines), kb
+
+
+def _short_time(value) -> str:
+    if not value:
+        return ""
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00")).astimezone(timezone.utc)
+        return dt.strftime("%b %d %H:%M UTC")
+    except ValueError:
+        return esc(str(value))
+
+
+async def deposit_status_view(engine: Engine) -> tuple[str, InlineKeyboardMarkup]:
+    setup = await engine.client.trading_setup()
+    addrs = deposit.main_wallet_addresses(setup)
+    bals = deposit.stable_balances(await engine.client.balances())
+    txs = await engine.client.transactions(limit=50, types=["transfer"])
+    deps = deposit.incoming_deposits(txs, addrs, limit=5)
+    lines = ["🔄 <b>Deposit status</b>", ""]
+    if bals:
+        lines.append("<b>Stablecoin balances</b>")
+        for b in bals:
+            where = deposit.chain_label(b["chain"]) if b.get("chain") else (b.get("venue") or "")
+            lines.append(f"• {esc(b['symbol'])} ({esc(where)}): {fmt(b['total'])} · avail {fmt(b['available'])}")
+    else:
+        lines.append("No stablecoin balance yet.")
+    lines += ["", "<b>Recent incoming deposits</b>"]
+    if deps:
+        for d in deps:
+            net = f" on {esc(deposit.chain_label(d['chain']))}" if d.get("chain") else ""
+            lines.append(f"• +{fmt(d['qty'])} {esc(d['symbol'])}{net} · {esc(d['status'])} · {_short_time(d['created_at'])}")
+    else:
+        lines.append("No incoming deposits found yet.")
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔄 Refresh", callback_data="depstatus"),
+         InlineKeyboardButton("⬅️ Deposit options", callback_data="deposit")],
+        [InlineKeyboardButton("🏠 Menu", callback_data="menu")],
+    ])
+    return "\n".join(lines), kb
+
+
+async def _deposit_guard(update: Update, engine: Engine) -> bool:
+    if not engine.client.has_key:
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔑 Connect API Key", callback_data="connect")],
+                                   [InlineKeyboardButton("🏠 Menu", callback_data="menu")]])
+        await reply(update, DEPOSIT_CONNECT_TEXT, kb)
+        return False
+    return True
+
+
+async def show_deposit_menu(update: Update, engine: Engine) -> None:
+    if not await _deposit_guard(update, engine):
+        return
+    try:
+        setup, opts = await load_deposit_options(engine)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("deposit setup failed: %s", exc)
+        await reply(update, "❌ Couldn't load your deposit addresses from True Markets right now. Try again shortly.")
+        return
+    if not deposit.main_wallet_addresses(setup):
+        await reply(update, "⚠️ True Markets didn't return a wallet address for your account. "
+                            "Check your deposit address on app.truemarkets.co.")
+        return
+    text, kb = deposit_menu_view(setup, opts)
+    await reply(update, text, kb)
+
+
+async def show_deposit_option(update: Update, engine: Engine, oid: str) -> dict | None:
+    if not await _deposit_guard(update, engine):
+        return None
+    try:
+        setup, opts = await load_deposit_options(engine)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("deposit option failed: %s", exc)
+        await reply(update, "❌ Couldn't load your deposit address from True Markets right now. Try again shortly.")
+        return None
+    o = deposit.find_option(opts, oid)
+    if o is None:
+        text, kb = deposit_menu_view(setup, opts)
+        await reply(update, "That deposit option isn't available right now. Pick one below.\n\n" + text, kb)
+        return None
+    text, kb = deposit_option_view(o)
+    await reply(update, text, kb)
+    return o
+
+
+async def send_deposit_qr(update: Update, engine: Engine, oid: str) -> None:
+    o = await show_deposit_option(update, engine, oid)
+    if o is None:
+        return
+    png = await asyncio.to_thread(deposit.qr_png, o["address"])
+    chat = update.effective_chat
+    caption = (f"📱 <b>{esc(o['symbol'])} on {esc(deposit.chain_label(o['chain']))}</b>\n"
+               f"<code>{esc(o['address'])}</code>\n"
+               f"⚠️ Only send {esc(o['symbol'])} on {esc(deposit.chain_label(o['chain']))}.")
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Check Deposits", callback_data="depstatus"),
+                                InlineKeyboardButton("⬅️ Deposit options", callback_data="deposit")]])
+    await chat.send_photo(photo=io.BytesIO(png), caption=caption, parse_mode=ParseMode.HTML,
+                          reply_markup=kb, filename=f"deposit-{o['chain']}-{o['symbol']}.png")
+
+
+async def cmd_deposit(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await guard(update, context):
+        return
+    await show_deposit_menu(update, E(context, update))
+
+
 # ---------------- callbacks ----------------
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -1529,6 +1701,24 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             tf = normalize_timeframe(data.split(":", 1)[1]) if ":" in data else None
             text, tf = await stats_text(engine, tf)
             await reply(update, text, stats_keyboard(tf))
+        elif data == "deposit":
+            await show_deposit_menu(update, engine)
+        elif data.startswith("dep:"):
+            await show_deposit_option(update, engine, data[4:])
+        elif data.startswith("depqr:"):
+            try:
+                await send_deposit_qr(update, engine, data[6:])
+            except Exception as exc:  # noqa: BLE001
+                log.exception("deposit QR failed")
+                await reply(update, f"❌ Could not render the QR code ({esc(type(exc).__name__)}).")
+        elif data == "depstatus":
+            if await _deposit_guard(update, engine):
+                try:
+                    text, kb = await deposit_status_view(engine)
+                    await reply(update, text, kb)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("deposit status failed: %s", exc)
+                    await reply(update, "❌ Couldn't check deposits right now. Try again shortly.")
         elif data.startswith("pnlcard:"):
             tf = normalize_timeframe(data.split(":", 1)[1])
             try:
@@ -1648,6 +1838,7 @@ COMMANDS = {
     "mode": cmd_mode, "limits": cmd_limits, "setlimit": cmd_setlimit,
     "connect": cmd_connect, "disconnect": cmd_disconnect,
     "pnlcard": cmd_pnlcard,
+    "deposit": cmd_deposit,
     "analytics": cmd_analytics,
 }
 
@@ -1800,6 +1991,7 @@ def build_app(token: str, engine: Engine, store: Store) -> Application:
                 BotCommand("volume", "Traded volume"),
                 BotCommand("stats", "📊 Stats: P&L, volume, maker ratio, Arena points"),
                 BotCommand("pnlcard", "📸 Shareable P&L card image"),
+                BotCommand("deposit", "💰 Deposit: your True Markets deposit address + QR"),
             ])
         except Exception as exc:  # noqa: BLE001
             log.warning("set_my_commands failed: %s", type(exc).__name__)

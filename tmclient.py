@@ -307,6 +307,43 @@ class TrueMarketsClient:
         data = await self._request("GET", "/v1/gateway/balances", auth=True)
         return data.get("data", []) if isinstance(data, dict) else []
 
+    # ---------- deposits / funding (read-only) ----------
+    async def trading_setup(self) -> dict:
+        """GET /v1/account/me/trading: the user's wallets and their Solana/EVM addresses."""
+        data = await self._request("GET", "/v1/account/me/trading", auth=True)
+        return data if isinstance(data, dict) else {}
+
+    async def transactions(self, limit: int = 50, types: list[str] | None = None) -> list[dict]:
+        """GET /v1/gateway/transactions: orders and transfers, newest first.
+
+        The live API accepts one `type` value per request (a repeated or comma-joined list is
+        rejected with HTTP 400), and the unfiltered feed is dominated by orders, so callers that
+        need transfers should pass types=["transfer"]. Multiple types are fetched one at a time
+        and merged newest first.
+        """
+        if types and len(types) > 1:
+            merged: list[dict] = []
+            for t in types:
+                merged.extend(await self.transactions(limit=limit, types=[t]))
+            merged.sort(key=lambda r: str(r.get("created_at") or ""), reverse=True)
+            return merged[:limit] if limit else merged
+        params: dict = {"limit": limit}
+        if types:
+            params["type"] = types[0]
+        data = await self._request("GET", "/v1/gateway/transactions", auth=True, params=params)
+        return data.get("data", []) if isinstance(data, dict) else []
+
+    async def crypto_assets(self, max_age: float = 300) -> list[dict]:
+        """Public crypto catalog (stablecoins with their chain and token contract)."""
+        now = time.time()
+        cached = getattr(self, "_crypto_catalog", None)
+        if cached and now - cached[0] < max_age:
+            return cached[1]
+        data = await self._request("GET", "/v1/gateway/assets", params={"asset_class": "crypto"})
+        rows = data.get("data", []) if isinstance(data, dict) else []
+        self._crypto_catalog = (now, rows)
+        return rows
+
     async def positions(self) -> Any:
         return await self._request("GET", "/v1/gateway/positions", auth=True)
 
