@@ -3771,6 +3771,34 @@ def test_health_server() -> None:
                 pass
 
 
+def test_bot_token_env_aliases() -> None:
+    print("\n== 20. Bot token env var aliases ==")
+    import bot as bot_mod
+
+    names = list(bot_mod.BOT_TOKEN_ENV_NAMES)
+    saved = {n: os.environ.pop(n, None) for n in names}
+    try:
+        tok, src = bot_mod.load_bot_token()
+        check("load_bot_token returns empty when no token env var is set", tok == "" and src is None)
+        os.environ["True-market-bot"] = "  123456:ALIAS-TOKEN  "
+        tok, src = bot_mod.load_bot_token()
+        check("load_bot_token falls back to True-market-bot", tok == "123456:ALIAS-TOKEN" and src == "True-market-bot")
+        os.environ["TELEGRAM_BOT_TOKEN"] = "123456:TG-TOKEN"
+        tok, src = bot_mod.load_bot_token()
+        check("TELEGRAM_BOT_TOKEN wins over True-market-bot", tok == "123456:TG-TOKEN" and src == "TELEGRAM_BOT_TOKEN")
+        os.environ["TRUEMARKET_BOT_TOKEN"] = "123456:PRIMARY-TOKEN"
+        tok, src = bot_mod.load_bot_token()
+        check("TRUEMARKET_BOT_TOKEN takes priority over aliases", tok == "123456:PRIMARY-TOKEN" and src == "TRUEMARKET_BOT_TOKEN")
+        os.environ["TRUEMARKET_BOT_TOKEN"] = "   "
+        tok, src = bot_mod.load_bot_token()
+        check("blank TRUEMARKET_BOT_TOKEN falls through to alias", src == "TELEGRAM_BOT_TOKEN")
+    finally:
+        for n in names:
+            os.environ.pop(n, None)
+            if saved[n] is not None:
+                os.environ[n] = saved[n]
+
+
 async def main() -> int:
     test_rules()
     client = TrueMarketsClient(None)
@@ -3796,6 +3824,7 @@ async def main() -> int:
     await test_markets_skew_execution_export()
     await test_settings_hub_and_custom_buttons()
     test_health_server()
+    test_bot_token_env_aliases()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     print(f"\n==== {passed}/{len(RESULTS)} checks passed ====")
     for n, ok, d in RESULTS:

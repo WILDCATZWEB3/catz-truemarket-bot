@@ -4123,8 +4123,32 @@ def start_health_server(engine: Engine, port: int | None = None) -> ThreadingHTT
     return server
 
 
+# Env var names accepted for the Telegram bot token, in priority order.
+# TRUEMARKET_BOT_TOKEN is the documented name. The others cover names that were
+# entered by mistake on a host dashboard (for example "True-market-bot" on Render).
+BOT_TOKEN_ENV_NAMES = (
+    "TRUEMARKET_BOT_TOKEN",
+    "TRUEMARKET_TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_BOT_TOKEN",
+    "True-market-bot",
+    "TRUE_MARKET_BOT",
+    "TRUEMARKET_BOT",
+)
+
+
+def load_bot_token() -> tuple[str, str | None]:
+    """Return (token, env var name it came from). Token is empty if none is set."""
+    for name in BOT_TOKEN_ENV_NAMES:
+        value = os.environ.get(name, "").strip().strip('"').strip("'")
+        if value:
+            return value, name
+    return "", None
+
+
 def main() -> None:
-    token = os.environ.get("TRUEMARKET_BOT_TOKEN", "").strip()
+    token, token_source = load_bot_token()
+    if token and token_source != "TRUEMARKET_BOT_TOKEN":
+        log.warning("TRUEMARKET_BOT_TOKEN is not set; using bot token from env var %s", token_source)
     if not token:
         raise SystemExit("TRUEMARKET_BOT_TOKEN is not set")
     enc_secret = os.environ.get("KEY_ENCRYPTION_SECRET", "").strip()
