@@ -425,3 +425,98 @@ class TrueMarketsClient:
             raise TMError("No True Markets API key configured")
         return [self.auth.stamp(p["payload"]) for p in payloads]
 
+
+
+    # ---------- withdrawals / on-chain transfers ----------
+    async def list_gateway_assets(self, max_age: float = 300) -> list[dict]:
+        """Public asset catalog across crypto and stock classes (each row carries venue, chain, decimals, networks)."""
+        now = time.time()
+        cached = getattr(self, "_gateway_catalog", None)
+        if cached and now - cached[0] < max_age:
+            return cached[1]
+        rows: list[dict] = []
+        seen: set[str] = set()
+        for asset_class in ("crypto", "stock"):
+            data = await self._request("GET", "/v1/gateway/assets", params={"asset_class": asset_class})
+            for a in (data.get("data", []) if isinstance(data, dict) else []):
+                key = str(a.get("id") or "")
+                if key and key in seen:
+                    continue
+                if key:
+                    seen.add(key)
+                rows.append(a)
+        self._gateway_catalog = (now, rows)
+        return rows
+
+    async def create_transfer(self, asset_id: str, qty: str, to: str, network: str | None = None,
+                              qty_unit: str = "base") -> dict:
+        """POST /v1/gateway/transfers. Returns the TransferDetail (id, status, payloads to sign).
+
+        `network` is only sent when given: DeFi transfers derive the network from the asset's chain
+        and must omit it; CeFi withdrawals name one of the asset's supported networks.
+        """
+        body: dict[str, Any] = {"asset_id": str(asset_id), "qty": str(qty), "qty_unit": qty_unit, "to": to}
+        if network:
+            body["network"] = str(network).lower()
+        data = await self._request("POST", "/v1/gateway/transfers", auth=True, json_body=body, retries=0)
+        return data if isinstance(data, dict) else {}
+
+    def sign_transfer_payloads(self, unsigned_payloads: list[dict] | None) -> list[str]:
+        """Turnkey API-key stamps (base64url, no padding) over each unsigned payload, in order."""
+        if self.auth is None:
+            raise TMError("No True Markets API key configured")
+        out: list[str] = []
+        for p in unsigned_payloads or []:
+            payload = p.get("payload") if isinstance(p, dict) else p
+            if not isinstance(payload, (str, bytes)) or not payload:
+                raise TMError("transfer payload is missing")
+            out.append(self.auth.stamp(payload))
+        return out
+
+    async def execute_transfer(self, transfer_id: str, signatures: list[str]) -> dict:
+        """POST /v1/gateway/transfers/{id}/execute with auth_type api_key."""
+        data = await self._request("POST", f"/v1/gateway/transfers/{transfer_id}/execute", auth=True,
+                                   json_body={"signatures": list(signatures), "auth_type": "api_key"}, retries=0)
+        return data if isinstance(data, dict) else {}
+
+    async def get_transfer(self, transfer_id: str) -> dict:
+        data = await self._request("GET", f"/v1/gateway/transfers/{transfer_id}", auth=True)
+        return data if isinstance(data, dict) else {}
+
+    async def list_transfers(self, limit: int = 10) -> list[dict]:
+        data = await self._request("GET", "/v1/gateway/transfers", auth=True, params={"limit": int(limit)})
+        if isinstance(data, list):
+            return data
+        return data.get("data", []) if isinstance(data, dict) else []
+
+    async def withdraw(self, asset_id: str, qty: str, to: str, network: str | None = None,
+                       qty_unit: str = "base") -> dict:
+        """Create, sign and execute one on-chain transfer. Call only after the user explicitly confirmed.
+
+        If the transfer was created but signing/execution fails, the error carries the created
+        transfer (exc.transfer) so the caller can report its ID instead of silently retrying.
+        """
+        created = await self.create_transfer(asset_id, qty, to, network=network, qty_unit=qty_unit)
+        tid = str(created.get("id") or "")
+        if not tid:
+            raise TMError("True Markets did not return a transfer ID")
+        status = str(created.get("status") or "")
+        payloads = created.get("payloads") or created.get("unsigned_payloads") or []
+        if status and status != "awaiting_signature":
+            return created
+        if not payloads:
+            err = TMError("True Markets returned no payloads to sign for this transfer")
+            err.transfer = created  # type: ignore[attr-defined]
+            raise err
+        try:
+            signatures = self.sign_transfer_payloads(payloads)
+            done = await self.execute_transfer(tid, signatures)
+        except Exception as exc:
+            try:
+                exc.transfer = created  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        if isinstance(done, dict) and not done.get("id"):
+            done["id"] = tid
+        return done

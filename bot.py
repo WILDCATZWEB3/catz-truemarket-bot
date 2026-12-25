@@ -5,6 +5,7 @@ Limit-order manual trading + automated 2-minute buy/sell loop, dry-run by defaul
 from __future__ import annotations
 
 import asyncio
+import secrets
 import io
 import base64
 import html
@@ -28,6 +29,7 @@ from rules import D, fmt
 from store import Store
 import pnl_card
 import deposit
+import withdraw
 from tmauth import AuthError, TrueMarketsAuth, load_key_from_env, parse_key_bundle
 from tmclient import ARENA_SYMBOLS, LOW_LIQ_SYMBOLS, TMError, TrueMarketsClient
 
@@ -203,7 +205,8 @@ def main_menu(engine: Engine | None = None, owner: bool = True, admin: bool | No
          InlineKeyboardButton("🔥 10× books", callback_data="m:10x")],
         [InlineKeyboardButton("📑 Orders", callback_data="orders"),
          InlineKeyboardButton("💰 Balance", callback_data="balance")],
-        [InlineKeyboardButton("💰 Deposit", callback_data="deposit")],
+        [InlineKeyboardButton("💰 Deposit", callback_data="deposit"),
+         InlineKeyboardButton("💸 Withdraw", callback_data="withdraw")],
         [InlineKeyboardButton("📦 Positions", callback_data="positions"),
          InlineKeyboardButton("📊 Volume", callback_data="volume")],
         [InlineKeyboardButton("📈 Stats", callback_data="stats"),
@@ -1279,6 +1282,8 @@ async def on_key_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not msg or not update.effective_user or not update.effective_chat:
         return
     awaiting = bool(context.user_data.get("awaiting_key"))
+    if not awaiting and await handle_withdraw_text(update, context):
+        return
     if (context.user_data.get("awaiting_referral_code") and msg.text and not awaiting
             and not ("key_id" in msg.text and "private_key" in msg.text)):
         await apply_referral_code(update, context, msg.text.strip())
@@ -1780,6 +1785,380 @@ async def cmd_deposit(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await show_deposit_menu(update, E(context, update))
 
 
+
+# ---------------- withdrawals ----------------
+WITHDRAW_STATE = "withdraw_flow"
+WITHDRAW_CONNECT_TEXT = ("💸 <b>Withdraw</b>\n\n🔑 Connect your True Markets API key first so I can load "
+                         "<b>your own</b> balances and send withdrawals from your wallet.\n"
+                         "Tap <b>🔑 Connect API Key</b> or send /connect.")
+WITHDRAW_DRY_TEXT = ("💸 <b>Withdraw</b>\n\nWithdrawals move <b>real funds</b>, so they only work in "
+                     "<b>🔴 Live Mode</b>. You're currently in 🧪 DRY-RUN (paper).\n\n"
+                     "Send /mode live and confirm live trading, then send /withdraw again.")
+
+
+def clear_withdraw(context) -> None:
+    try:
+        context.user_data.pop(WITHDRAW_STATE, None)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _wd_cancel_kb(back: str | None = None) -> InlineKeyboardMarkup:
+    row = []
+    if back:
+        row.append(InlineKeyboardButton("⬅️ Back", callback_data=back))
+    row.append(InlineKeyboardButton("❌ Cancel", callback_data="wd:cancel"))
+    return InlineKeyboardMarkup([row])
+
+
+async def _withdraw_guard(update: Update, engine: Engine) -> bool:
+    if not engine.client.has_key:
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔑 Connect API Key", callback_data="connect")],
+                                   [InlineKeyboardButton("🏠 Menu", callback_data="menu")]])
+        await reply(update, WITHDRAW_CONNECT_TEXT, kb)
+        return False
+    if engine.is_dry:
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Menu", callback_data="menu")]])
+        await reply(update, WITHDRAW_DRY_TEXT, kb)
+        return False
+    return True
+
+
+async def load_withdrawable(engine: Engine) -> list[dict]:
+    balances = await engine.client.balances()
+    catalog = await engine.client.list_gateway_assets()
+    return withdraw.withdrawable_assets(balances, catalog)
+
+
+def withdraw_assets_view(assets: list[dict]) -> tuple[str, InlineKeyboardMarkup]:
+    lines = ["💸 <b>Withdraw</b>", "",
+             "Send funds from your True Markets wallet to an external wallet address."]
+    rows = []
+    if assets:
+        lines += ["", "<b>Step 1 of 5:</b> pick the asset to withdraw 👇"]
+        for i, a in enumerate(assets):
+            rows.append([InlineKeyboardButton(withdraw.asset_button_label(a), callback_data=f"wd:a:{i}")])
+    else:
+        lines += ["", "You have no withdrawable balance right now. Deposit funds first with /deposit."]
+    rows.append([InlineKeyboardButton("📜 Recent Withdrawals", callback_data="wd:recent")])
+    rows.append([InlineKeyboardButton("⬅️ Back", callback_data="menu")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+def withdraw_networks_view(a: dict) -> tuple[str, InlineKeyboardMarkup]:
+    nets = a["networks"]
+    lines = ["💸 <b>Withdraw</b>", "",
+             f"<b>Asset:</b> {esc(a['symbol'])} · available {withdraw.plain(a['available'])}",
+             "", "<b>Step 2 of 5:</b> pick the destination network 👇",
+             "Choose the network your receiving wallet uses. Sending on the wrong network can lose funds."]
+    rows = []
+    row = []
+    for i, n in enumerate(nets):
+        row.append(InlineKeyboardButton(withdraw.chain_label(n), callback_data=f"wd:n:{i}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([InlineKeyboardButton("⬅️ Back", callback_data="withdraw"),
+                 InlineKeyboardButton("❌ Cancel", callback_data="wd:cancel")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+def withdraw_address_prompt(st: dict) -> tuple[str, InlineKeyboardMarkup]:
+    a = st["asset"]
+    fam = withdraw.network_family(st["network"])
+    hint = {"solana": "Solana addresses are 32–44 letters and numbers.",
+            "evm": f"{withdraw.chain_label(st['network'])} addresses start with 0x followed by 40 characters.",
+            "bitcoin": "Bitcoin addresses start with bc1, 1 or 3."}.get(fam, "")
+    text = ("💸 <b>Withdraw</b>\n\n"
+            f"<b>Asset:</b> {esc(a['symbol'])}\n"
+            f"<b>Network:</b> {esc(withdraw.chain_label(st['network']))}\n\n"
+            "<b>Step 3 of 5:</b> paste the <b>destination wallet address</b> below.\n"
+            + (hint + "\n" if hint else "")
+            + "Make sure the address belongs to you and supports this network.")
+    return text, _wd_cancel_kb("wd:nets")
+
+
+def withdraw_amount_prompt(st: dict) -> tuple[str, InlineKeyboardMarkup]:
+    a = st["asset"]
+    text = ("💸 <b>Withdraw</b>\n\n"
+            f"<b>Asset:</b> {esc(a['symbol'])}\n"
+            f"<b>Network:</b> {esc(withdraw.chain_label(st['network']))}\n"
+            f"<b>Destination:</b>\n<code>{esc(st['address'])}</code>\n\n"
+            f"<b>Available:</b> {withdraw.plain(a['available'])} {esc(a['symbol'])}\n\n"
+            "<b>Step 4 of 5:</b> choose an amount below, or type a custom amount.")
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("25%", callback_data="wd:p:25"),
+         InlineKeyboardButton("50%", callback_data="wd:p:50"),
+         InlineKeyboardButton("MAX", callback_data="wd:p:max")],
+        [InlineKeyboardButton("⬅️ Back", callback_data="wd:addr"),
+         InlineKeyboardButton("❌ Cancel", callback_data="wd:cancel")],
+    ])
+    return text, kb
+
+
+def withdraw_confirm_view(st: dict) -> tuple[str, InlineKeyboardMarkup]:
+    text = "<b>Step 5 of 5</b>\n\n" + withdraw.confirm_text(st["asset"], st["network"], st["address"], st["amount"])
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Confirm Withdrawal", callback_data=f"wd:confirm:{st['nonce']}")],
+        [InlineKeyboardButton("⬅️ Change Amount", callback_data="wd:amt"),
+         InlineKeyboardButton("❌ Cancel", callback_data="wd:cancel")],
+    ])
+    return text, kb
+
+
+def withdraw_receipt_kb(tid: str) -> InlineKeyboardMarkup:
+    rows = []
+    if tid:
+        rows.append([InlineKeyboardButton("🔄 Check Status", callback_data=f"wd:st:{tid}")])
+    rows.append([InlineKeyboardButton("📜 Recent Withdrawals", callback_data="wd:recent"),
+                 InlineKeyboardButton("⬅️ Back", callback_data="withdraw")])
+    rows.append([InlineKeyboardButton("🏠 Menu", callback_data="menu")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def show_withdraw_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, engine: Engine) -> None:
+    clear_withdraw(context)
+    if not await _withdraw_guard(update, engine):
+        return
+    try:
+        assets = await load_withdrawable(engine)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("withdraw balances failed: %s", exc)
+        await reply(update, "❌ Couldn't load your balances from True Markets right now. Try again shortly.")
+        return
+    context.user_data[WITHDRAW_STATE] = {"step": "asset", "assets": assets}
+    text, kb = withdraw_assets_view(assets)
+    await reply(update, text, kb)
+
+
+async def show_recent_withdrawals(update: Update, engine: Engine) -> None:
+    if not engine.client.has_key:
+        await _withdraw_guard(update, engine)
+        return
+    try:
+        rows = await engine.client.list_transfers(limit=20)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("list transfers failed: %s", exc)
+        await reply(update, "❌ Couldn't load your withdrawals right now. Try again shortly.")
+        return
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Refresh", callback_data="wd:recent"),
+                                InlineKeyboardButton("⬅️ Back", callback_data="withdraw")]])
+    await reply(update, withdraw.recent_text(rows, limit=10), kb)
+
+
+async def handle_withdraw_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, engine: Engine,
+                                   data: str) -> None:
+    if data == "withdraw":
+        await show_withdraw_menu(update, context, engine)
+        return
+    if data == "wd:recent":
+        clear_withdraw(context)
+        await show_recent_withdrawals(update, engine)
+        return
+    if data == "wd:cancel":
+        clear_withdraw(context)
+        await reply(update, "❌ Withdrawal cancelled. Nothing was sent.", menu_for(context, update, engine))
+        return
+    if data.startswith("wd:st:"):
+        tid = data[6:]
+        if not engine.client.has_key:
+            await _withdraw_guard(update, engine)
+            return
+        try:
+            t = await engine.client.get_transfer(tid)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("get transfer failed: %s", exc)
+            await reply(update, "❌ Couldn't check this withdrawal right now. Try again shortly.",
+                        withdraw_receipt_kb(tid))
+            return
+        await reply(update, withdraw.receipt_text(t), withdraw_receipt_kb(str(t.get("id") or tid)))
+        return
+
+    if not await _withdraw_guard(update, engine):
+        clear_withdraw(context)
+        return
+    st = context.user_data.get(WITHDRAW_STATE)
+    if not isinstance(st, dict):
+        await show_withdraw_menu(update, context, engine)
+        return
+
+    if data.startswith("wd:a:"):
+        try:
+            idx = int(data[5:])
+            a = st["assets"][idx]
+        except (ValueError, KeyError, IndexError, TypeError):
+            await show_withdraw_menu(update, context, engine)
+            return
+        st.update({"step": "network", "asset": a})
+        for k in ("network", "address", "amount", "nonce"):
+            st.pop(k, None)
+        text, kb = withdraw_networks_view(a)
+        await reply(update, text, kb)
+        return
+
+    if data == "wd:nets":
+        a = st.get("asset")
+        if not a:
+            await show_withdraw_menu(update, context, engine)
+            return
+        st["step"] = "network"
+        text, kb = withdraw_networks_view(a)
+        await reply(update, text, kb)
+        return
+
+    if data.startswith("wd:n:"):
+        a = st.get("asset")
+        try:
+            n = a["networks"][int(data[5:])]
+        except (ValueError, KeyError, IndexError, TypeError):
+            await reply(update, "That network isn't available. Start again with /withdraw.")
+            return
+        st["network"] = n
+        st["step"] = "address"
+        st.pop("address", None)
+        st.pop("amount", None)
+        text, kb = withdraw_address_prompt(st)
+        await reply(update, text, kb)
+        return
+
+    if data == "wd:addr":
+        if not st.get("network"):
+            await show_withdraw_menu(update, context, engine)
+            return
+        st["step"] = "address"
+        text, kb = withdraw_address_prompt(st)
+        await reply(update, text, kb)
+        return
+
+    if data == "wd:amt":
+        if not st.get("address"):
+            await show_withdraw_menu(update, context, engine)
+            return
+        st["step"] = "amount"
+        st.pop("nonce", None)
+        text, kb = withdraw_amount_prompt(st)
+        await reply(update, text, kb)
+        return
+
+    if data.startswith("wd:p:"):
+        if st.get("step") not in ("amount",) or not st.get("address"):
+            await reply(update, "That withdrawal step has expired. Start again with /withdraw.")
+            return
+        a = st["asset"]
+        amt = withdraw.percent_amount(a["available"], data[5:], a.get("decimals"))
+        if amt <= 0:
+            text, kb = withdraw_amount_prompt(st)
+            await reply(update, "That amount rounds down to 0. Type a custom amount instead.\n\n" + text, kb)
+            return
+        st["amount"] = amt
+        st["step"] = "confirm"
+        st["nonce"] = secrets.token_hex(4)
+        text, kb = withdraw_confirm_view(st)
+        await reply(update, text, kb)
+        return
+
+    if data.startswith("wd:confirm:"):
+        nonce = data[len("wd:confirm:"):]
+        if st.get("step") != "confirm" or not nonce or nonce != st.get("nonce"):
+            await reply(update, "This confirmation is no longer active. Nothing was sent. Start again with /withdraw.")
+            return
+        # Lock immediately so a double tap can never send twice.
+        st["step"] = "executing"
+        st.pop("nonce", None)
+        a = st["asset"]
+        network = st["network"]
+        address = st["address"]
+        amount = st["amount"]
+        await reply(update, "⏳ Submitting your withdrawal…")
+        # Re-check the live available balance right before sending.
+        try:
+            fresh = await load_withdrawable(engine)
+            current = next((x for x in fresh if x["asset_id"] == a["asset_id"]), None)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("withdraw balance recheck failed: %s", exc)
+            current = None
+            fresh = None
+        if fresh is not None and (current is None or amount > current["available"]):
+            clear_withdraw(context)
+            avail = withdraw.plain(current["available"]) if current else "0"
+            await reply(update, f"❌ Your available {esc(a['symbol'])} balance is now {avail}, which is less than "
+                                f"{withdraw.plain(amount)}. Nothing was sent. Start again with /withdraw.",
+                        withdraw_receipt_kb(""))
+            return
+        send_network = network if a.get("send_network") else None
+        try:
+            result = await engine.client.withdraw(a["asset_id"], withdraw.plain(amount), address, network=send_network)
+        except Exception as exc:  # noqa: BLE001
+            clear_withdraw(context)
+            created = getattr(exc, "transfer", None)
+            log.warning("withdrawal failed for user %s: %s", getattr(update.effective_user, "id", "?"),
+                        type(exc).__name__)
+            text = "❌ " + withdraw.friendly_error(exc)
+            tid = str((created or {}).get("id") or "")
+            if tid:
+                text += (f"\n\nA transfer was created but not completed (ID <code>{esc(tid)}</code>). "
+                         "Check its status before trying again so you don't send twice.")
+            else:
+                text += "\n\nIf you're unsure whether it went through, check 📜 Recent Withdrawals before retrying."
+            await reply(update, text, withdraw_receipt_kb(tid))
+            return
+        clear_withdraw(context)
+        tid = str(result.get("id") or "")
+        await reply(update, withdraw.receipt_text(result, a, network, address, amount), withdraw_receipt_kb(tid))
+        return
+
+    await reply(update, "That withdrawal step isn't available. Start again with /withdraw.")
+
+
+async def handle_withdraw_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """Handle pasted address / typed amount while a withdrawal is in progress. Returns True if handled."""
+    st = context.user_data.get(WITHDRAW_STATE)
+    if not isinstance(st, dict) or st.get("step") not in ("address", "amount"):
+        return False
+    msg = update.effective_message
+    if not msg or not msg.text:
+        return False
+    engine = E(context, update)
+    if not engine.client.has_key or engine.is_dry:
+        clear_withdraw(context)
+        await _withdraw_guard(update, engine)
+        return True
+    text_in = msg.text.strip()
+    if st["step"] == "address":
+        ok, value = withdraw.validate_address(st.get("network"), text_in)
+        if not ok:
+            _, kb = withdraw_address_prompt(st)
+            await msg.reply_text("❌ " + esc(value), reply_markup=kb, parse_mode=ParseMode.HTML)
+            return True
+        st["address"] = value
+        st["step"] = "amount"
+        text, kb = withdraw_amount_prompt(st)
+        await msg.reply_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        return True
+    a = st["asset"]
+    ok, amount, err = withdraw.validate_amount(text_in, a["available"], a.get("decimals"))
+    if not ok:
+        _, kb = withdraw_amount_prompt(st)
+        await msg.reply_text("❌ " + esc(err), reply_markup=kb, parse_mode=ParseMode.HTML)
+        return True
+    st["amount"] = amount
+    st["step"] = "confirm"
+    st["nonce"] = secrets.token_hex(4)
+    text, kb = withdraw_confirm_view(st)
+    await msg.reply_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    return True
+
+
+async def cmd_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await guard(update, context):
+        return
+    context.user_data["awaiting_key"] = False
+    context.user_data["awaiting_referral_code"] = False
+    await show_withdraw_menu(update, context, E(context, update))
+
+
 # ---------------- callbacks ----------------
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -1815,6 +2194,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     menu = menu_for(context, update, engine)
     data = data0
     try:
+        if not (data == "withdraw" or data.startswith("wd:")):
+            clear_withdraw(context)
         if data == "menu":
             context.user_data["awaiting_key"] = False
             context.user_data["awaiting_referral_code"] = False
@@ -1881,6 +2262,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await reply(update, text, kb)
         elif data == "deposit":
             await show_deposit_menu(update, engine)
+        elif data == "withdraw" or data.startswith("wd:"):
+            await handle_withdraw_callback(update, context, engine, data)
         elif data.startswith("dep:"):
             await show_deposit_option(update, engine, data[4:])
         elif data.startswith("depqr:"):
@@ -2017,6 +2400,7 @@ COMMANDS = {
     "connect": cmd_connect, "disconnect": cmd_disconnect,
     "pnlcard": cmd_pnlcard,
     "deposit": cmd_deposit,
+    "withdraw": cmd_withdraw,
     "analytics": cmd_analytics,
     "referral": cmd_referral,
     "referrals": cmd_referral,
@@ -2172,6 +2556,7 @@ def build_app(token: str, engine: Engine, store: Store) -> Application:
                 BotCommand("stats", "📊 Stats: P&L, volume, maker ratio, Arena points"),
                 BotCommand("pnlcard", "📸 Shareable P&L card image"),
                 BotCommand("deposit", "💰 Deposit: your True Markets deposit address + QR"),
+                BotCommand("withdraw", "💸 Withdraw: send funds to an external wallet"),
                 BotCommand("referral", "🔗 Referral: your personal invite link and referral stats"),
             ])
         except Exception as exc:  # noqa: BLE001
@@ -2199,6 +2584,10 @@ async def remember_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat and update.effective_user:
         eng = E(context, update)
         eng.store.set_setting("notify_chat_id", str(update.effective_chat.id))
+    text = (update.effective_message.text or "") if update.effective_message else ""
+    cmd = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
+    if cmd and cmd != "/withdraw":
+        clear_withdraw(context)
 
 
 def build_engine() -> tuple[Engine, Store, TrueMarketsClient]:

@@ -2490,6 +2490,357 @@ async def test_referral_links():
                 os.environ[k] = v
 
 
+
+async def test_withdraw_feature() -> None:
+    print("\n== withdraw feature ==")
+    import withdraw
+    from decimal import Decimal as DD
+
+    SOL = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin"
+    EVM = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"
+    check("solana address accepted", withdraw.validate_address("solana", SOL)[0])
+    check("solana rejects EVM address", not withdraw.validate_address("solana", EVM)[0])
+    check("solana rejects invalid base58 chars", not withdraw.validate_address("solana", "0OIl" + SOL[4:])[0])
+    check("solana rejects too short", not withdraw.validate_address("sol", "abc")[0])
+    for net in ("base", "arbitrum", "ethereum", "robinhood", "optimism", "polygon"):
+        check(f"EVM address accepted on {net}", withdraw.validate_address(net, EVM)[0])
+    check("EVM rejects solana address", not withdraw.validate_address("base", SOL)[0])
+    check("EVM rejects short hex", not withdraw.validate_address("arbitrum", "0x1234")[0])
+    check("EVM rejects zero address", not withdraw.validate_address("base", "0x" + "0" * 40)[0])
+    check("bitcoin bech32 accepted", withdraw.validate_address("bitcoin", "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")[0])
+    check("bitcoin legacy accepted", withdraw.validate_address("btc", "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa")[0])
+    check("bitcoin rejects EVM", not withdraw.validate_address("bitcoin", EVM)[0])
+    check("address with spaces rejected", not withdraw.validate_address("solana", SOL[:10] + " " + SOL[10:])[0])
+
+    avail = DD("10")
+    check("amount zero rejected", not withdraw.validate_amount("0", avail, 6)[0])
+    check("amount negative rejected", not withdraw.validate_amount("-2", avail, 6)[0])
+    check("amount above balance rejected", not withdraw.validate_amount("10.01", avail, 6)[0])
+    check("scientific notation rejected", not withdraw.validate_amount("1e1", avail, 6)[0])
+    ok, amt, _ = withdraw.validate_amount("2.5", avail, 6)
+    check("valid decimal amount accepted", ok and amt == DD("2.5"))
+    ok, amt, _ = withdraw.validate_amount("10", avail, 6)
+    check("amount equal to balance accepted", ok and amt == DD("10"))
+    check("too many decimals rejected", not withdraw.validate_amount("1.1234567", avail, 6)[0])
+    check("25% rounds down to precision", withdraw.percent_amount(DD("10.1234567"), "25", 6) == DD("2.530864"))
+    check("50% amount", withdraw.percent_amount(DD("10"), "50", 6) == DD("5"))
+    check("MAX amount", withdraw.percent_amount(DD("10.1234567"), "max", 6) == DD("10.123456"))
+    check("plain never uses scientific notation", withdraw.plain(DD("0.00000010")) == "0.0000001")
+
+    catalog = [
+        {"id": "usdc-sol", "symbol": "USDC", "venue": "defi", "chain": "solana", "decimals": 6, "networks": []},
+        {"id": "usdc-base", "symbol": "USDC", "venue": "defi", "chain": "base", "decimals": 6, "networks": []},
+        {"id": "usdg-rh", "symbol": "USDG", "venue": "defi", "chain": "robinhood", "decimals": 6, "networks": []},
+        {"id": "eth-cefi", "symbol": "ETH", "venue": "cefi", "chain": None, "decimals": 8,
+         "networks": [{"network": "ethereum", "compatible_networks": ["arbitrum"]}]},
+        {"id": "usdc-cefi", "symbol": "USDC", "venue": "cefi", "chain": None, "decimals": 6, "networks": []},
+        {"id": "hc", "symbol": "USDC", "venue": "defi", "chain": "hypercore-spot", "decimals": 8, "networks": []},
+    ]
+    balances = [
+        {"asset_id": "usdc-sol", "symbol": "USDC", "venue": "defi", "chain": "solana", "available": "7.6", "total": "7.6"},
+        {"asset_id": "usdc-base", "symbol": "USDC", "venue": "defi", "chain": "base", "available": "3", "total": "3"},
+        {"asset_id": "usdg-rh", "symbol": "USDG", "venue": "defi", "chain": "robinhood", "available": "0", "total": "0"},
+        {"asset_id": "eth-cefi", "symbol": "ETH", "venue": "cefi", "chain": None, "available": "0.5", "total": "0.5"},
+        {"asset_id": "usdc-cefi", "symbol": "USDC", "venue": "cefi", "chain": None, "available": "20", "total": "20"},
+        {"asset_id": "hc", "symbol": "USDC", "venue": "defi", "chain": "hypercore-spot", "available": "4", "total": "4"},
+        {"symbol": "USDC", "venue": "defi", "chain": "solana", "available": "1", "total": "1"},
+    ]
+    assets = withdraw.withdrawable_assets(balances, catalog)
+    ids = [(a["asset_id"], a["networks"], a["send_network"]) for a in assets]
+    check("withdrawable assets resolved from balances + metadata",
+          ("usdc-sol", ["solana"], False) in ids and ("usdc-base", ["base"], False) in ids
+          and ("eth-cefi", ["ethereum", "arbitrum"], True) in ids, str(ids))
+    check("zero balance, CeFi without rails and HyperCore rows excluded",
+          all(a["asset_id"] not in ("usdg-rh", "usdc-cefi", "hc") for a in assets), str(ids))
+    check("balance without asset_id matched by symbol/venue/chain",
+          sum(1 for a in assets if a["asset_id"] == "usdc-sol") == 2, str(ids))
+
+    # signing format
+    key = ec.generate_private_key(ec.SECP256R1())
+    auth = tmauth.TrueMarketsAuth("wd-test", key)
+    client = TrueMarketsClient(auth)
+    payload = '{"type":"ACTIVITY_TYPE_SIGN_TRANSACTION_V2","timestampMs":"1"}\n'
+    sigs = client.sign_transfer_payloads([{"payload": payload, "digest": "x"}, {"payload": payload}])
+    stamp = json.loads(tmauth.b64u_decode(sigs[0]))
+    verified = True
+    try:
+        key.public_key().verify(bytes.fromhex(stamp["signature"]), payload.encode(), ec.ECDSA(hashes.SHA256()))
+    except Exception:  # noqa: BLE001
+        verified = False
+    check("transfer payload stamp is base64url without padding, TK P-256 scheme, valid DER signature",
+          len(sigs) == 2 and "=" not in sigs[0] and "+" not in sigs[0] and "/" not in sigs[0]
+          and stamp["scheme"] == "SIGNATURE_SCHEME_TK_API_P256" and verified
+          and stamp["publicKey"] == key.public_key().public_bytes(Encoding.X962, PublicFormat.CompressedPoint).hex())
+
+    # mocked HTTP create -> sign -> execute
+    import httpx
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content) if request.content else None
+        calls.append((request.method, request.url.path, body, request.url.query.decode()))
+        if request.method == "POST" and request.url.path == "/v1/gateway/transfers":
+            return httpx.Response(201, json={"id": "6d5c4b3a-2f1e-4d0c-9b8a-7f6e5d4c3b2a", "status": "awaiting_signature",
+                                             "asset_symbol": "USDC", "chain": "solana", "to": SOL, "qty": "2.5",
+                                             "payloads": [{"digest": "d", "payload": payload}]})
+        if request.url.path.endswith("/execute"):
+            return httpx.Response(200, json={"id": "6d5c4b3a-2f1e-4d0c-9b8a-7f6e5d4c3b2a", "status": "completed",
+                                             "direction": "out", "asset_symbol": "USDC", "chain": "solana", "to": SOL,
+                                             "qty": "2.5", "sent": "2.5", "fee": "0", "received": "2.5",
+                                             "tx_hash": "4Hn8abcYt3z", "explorer_url": "https://solscan.io/tx/4Hn8abcYt3z"})
+        if request.method == "GET" and request.url.path == "/v1/gateway/transfers":
+            return httpx.Response(200, json={"data": [
+                {"id": "t-out", "direction": "out", "status": "completed", "asset_symbol": "USDC", "chain": "solana",
+                 "to": SOL, "qty": "2.5", "tx_hash": "4Hn8abcYt3z", "created_at": "2026-12-24T10:00:00Z"},
+                {"id": "t-in", "direction": "in", "status": "completed", "asset_symbol": "USDC", "chain": "solana",
+                 "to": "someone", "qty": "99", "created_at": "2026-12-24T09:00:00Z"},
+            ]})
+        if request.method == "GET" and request.url.path.startswith("/v1/gateway/transfers/"):
+            return httpx.Response(200, json={"id": "6d5c4b3a-2f1e-4d0c-9b8a-7f6e5d4c3b2a", "status": "completed",
+                                             "direction": "out", "asset_symbol": "USDC", "chain": "solana", "to": SOL,
+                                             "qty": "2.5", "tx_hash": "4Hn8abcYt3z"})
+        return httpx.Response(404, json={"message": "unexpected"})
+
+    async def fake_token(force_refresh=False):
+        return "test-token"
+
+    auth.access_token = fake_token
+    await client.http.aclose()
+    client.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    res = await client.withdraw("usdc-sol", "2.5", SOL)
+    posts = [c for c in calls if c[0] == "POST"]
+    check("withdraw creates transfer without network for DeFi asset",
+          posts[0][1] == "/v1/gateway/transfers" and posts[0][2] == {"asset_id": "usdc-sol", "qty": "2.5",
+                                                                   "qty_unit": "base", "to": SOL}, str(posts[:1]))
+    ex = posts[1] if len(posts) > 1 else None
+    ex_ok = False
+    if ex:
+        s0 = json.loads(tmauth.b64u_decode(ex[2]["signatures"][0]))
+        ex_ok = (ex[1] == "/v1/gateway/transfers/6d5c4b3a-2f1e-4d0c-9b8a-7f6e5d4c3b2a/execute"
+                 and ex[2]["auth_type"] == "api_key" and len(ex[2]["signatures"]) == 1
+                 and s0["scheme"] == "SIGNATURE_SCHEME_TK_API_P256")
+    check("withdraw signs payload and executes with auth_type api_key", ex_ok, str(ex))
+    check("withdraw returns completed transfer with tx hash", res.get("status") == "completed" and res.get("tx_hash") == "4Hn8abcYt3z")
+    calls.clear()
+    await client.create_transfer("eth-cefi", "0.1", EVM, network="Ethereum")
+    check("create_transfer sends network for CeFi withdrawal", calls[-1][2].get("network") == "ethereum", str(calls[-1]))
+    got = await client.get_transfer("6d5c4b3a-2f1e-4d0c-9b8a-7f6e5d4c3b2a")
+    check("get_transfer reads transfer status", got.get("status") == "completed")
+    listed = await client.list_transfers(limit=10)
+    check("list_transfers returns rows and passes limit", len(listed) == 2 and "limit=10" in calls[-1][3], str(calls[-1]))
+    receipt = withdraw.receipt_text(res)
+    check("receipt shows transfer id, status, tx hash and explorer",
+          "6d5c4b3a-2f1e-4d0c-9b8a-7f6e5d4c3b2a" in receipt and "Completed" in receipt and "4Hn8abcYt3z" in receipt
+          and "solscan" in receipt, receipt)
+    recent = withdraw.recent_text(listed)
+    check("recent withdrawals lists outgoing only with status",
+          "2.5 USDC" in recent and "Completed" in recent and "99" not in recent, recent)
+    check("recent withdrawals empty state", "No withdrawals yet" in withdraw.recent_text([]))
+    await client.close()
+
+    # bot flow
+    import bot
+
+    class Sent:
+        items: list = []
+
+    class Msg:
+        def __init__(self, text=None):
+            self.text = text
+            self.document = None
+
+        async def reply_text(self, text, reply_markup=None, parse_mode=None):
+            Sent.items.append((text, reply_markup))
+
+        async def delete(self):
+            return None
+
+    class Chat:
+        type = "private"
+
+        def __init__(self, cid):
+            self.id = cid
+
+    class Q:
+        def __init__(self, data):
+            self.data = data
+
+        async def answer(self, *a, **k):
+            return None
+
+        async def edit_message_text(self, text, reply_markup=None, parse_mode=None):
+            Sent.items.append((text, reply_markup))
+
+    class Upd:
+        def __init__(self, uid, data=None, text=None):
+            self.callback_query = Q(data) if data else None
+            self.effective_message = Msg(text)
+            self.effective_user = type("Usr", (), {"id": uid, "username": None, "first_name": None})()
+            self.effective_chat = Chat(uid)
+
+    def ctx_for(app, user_data):
+        return type("Ctx", (), {"args": [], "application": app, "user_data": user_data})()
+
+    def cbs(kb):
+        return [b.callback_data for row in kb.inline_keyboard for b in row] if kb is not None else []
+
+    saved = {k: os.environ.get(k) for k in ("OWNER_TELEGRAM_USER_ID", "PUBLIC_MODE")}
+    os.environ["OWNER_TELEGRAM_USER_ID"] = "8739180241"
+    os.environ["PUBLIC_MODE"] = "true"
+    tmp = tempfile.mkdtemp(prefix="tmwithdraw-")
+    try:
+        st = Store(os.path.join(tmp, "w.db"))
+        eng = Engine(TrueMarketsClient(None), st.for_user(8739180241), dry_run_default=True)
+        app = bot.build_app("123456:WITHDRAW-TEST", eng, st)
+        cmds = set()
+        for group in app.handlers.values():
+            for h in group:
+                if hasattr(h, "commands"):
+                    cmds |= set(h.commands)
+        menu_cbs = cbs(bot.main_menu(owner=False))
+        check("/withdraw command registered", "withdraw" in bot.COMMANDS and "withdraw" in cmds)
+        check("💸 Withdraw button beside 💰 Deposit",
+              "withdraw" in menu_cbs and menu_cbs.index("withdraw") == menu_cbs.index("deposit") + 1, str(menu_cbs))
+
+        keyless = 5560001
+        Sent.items = []
+        await bot.cmd_withdraw(Upd(keyless), ctx_for(app, {}))
+        check("keyless /withdraw asks to connect", "Connect your True Markets API key" in Sent.items[-1][0])
+
+        uid = 5560002
+        ueng = Engine(TrueMarketsClient(None), st.for_user(uid), dry_run_default=True)
+        ueng.client.auth = object()
+        app.bot_data.setdefault("engines", {})[uid] = ueng
+        Sent.items = []
+        await bot.cmd_withdraw(Upd(uid), ctx_for(app, {}))
+        check("dry-run user is told withdrawals need Live Mode", "Live Mode" in Sent.items[-1][0], Sent.items[-1][0][:120])
+
+        ueng.mode = "live"
+        sent_calls = []
+
+        async def w_balances():
+            return balances
+
+        async def w_catalog(max_age=300):
+            return catalog
+
+        async def w_withdraw(asset_id, qty, to, network=None, qty_unit="base"):
+            sent_calls.append((asset_id, qty, to, network))
+            return {"id": "6d5c4b3a-2f1e-4d0c-9b8a-7f6e5d4c3b2a", "status": "pending", "direction": "out",
+                    "asset_symbol": "USDC", "chain": "solana", "to": to, "qty": qty}
+
+        async def w_get(tid):
+            return {"id": tid, "status": "completed", "direction": "out", "asset_symbol": "USDC", "chain": "solana",
+                    "to": SOL, "qty": "1.9", "tx_hash": "hash123"}
+
+        async def w_list(limit=10):
+            return listed
+
+        ueng.client.balances = w_balances
+        ueng.client.list_gateway_assets = w_catalog
+        ueng.client.withdraw = w_withdraw
+        ueng.client.get_transfer = w_get
+        ueng.client.list_transfers = w_list
+
+        ud: dict = {}
+        ctx = ctx_for(app, ud)
+        Sent.items = []
+        await bot.cmd_withdraw(Upd(uid), ctx)
+        text, kb = Sent.items[-1]
+        check("withdraw step 1 lists assets with balance and recent button",
+              "Step 1" in text and "wd:a:0" in cbs(kb) and "wd:recent" in cbs(kb), str(cbs(kb)))
+        assets_state = ud["withdraw_flow"]["assets"]
+        sol_idx = next(i for i, a in enumerate(assets_state) if a["asset_id"] == "usdc-sol" and a["available"] == DD("7.6"))
+        Sent.items = []
+        await bot.on_callback(Upd(uid, f"wd:a:{sol_idx}"), ctx)
+        check("step 2 shows supported networks", "Step 2" in Sent.items[-1][0] and "wd:n:0" in cbs(Sent.items[-1][1]))
+        Sent.items = []
+        await bot.on_callback(Upd(uid, "wd:n:0"), ctx)
+        check("step 3 asks for destination address", "Step 3" in Sent.items[-1][0] and ud["withdraw_flow"]["step"] == "address")
+        Sent.items = []
+        await bot.on_key_message(Upd(uid, text=EVM), ctx)
+        check("invalid Solana address re-prompts with hint", "Solana address" in Sent.items[-1][0]
+              and ud["withdraw_flow"]["step"] == "address", Sent.items[-1][0][:120])
+        Sent.items = []
+        await bot.on_key_message(Upd(uid, text=SOL), ctx)
+        check("valid address moves to amount step with percent buttons",
+              "Step 4" in Sent.items[-1][0] and {"wd:p:25", "wd:p:50", "wd:p:max"} <= set(cbs(Sent.items[-1][1]))
+              and SOL in Sent.items[-1][0])
+        Sent.items = []
+        await bot.on_key_message(Upd(uid, text="100"), ctx)
+        check("amount above balance rejected", "more than your available" in Sent.items[-1][0]
+              and ud["withdraw_flow"]["step"] == "amount")
+        Sent.items = []
+        await bot.on_callback(Upd(uid, "wd:p:25"), ctx)
+        text, kb = Sent.items[-1]
+        nonce_btn = next(c for c in cbs(kb) if c.startswith("wd:confirm:"))
+        check("25% shows confirmation with full address and irreversible warning",
+              "Confirm withdrawal" in text and SOL in text and "1.9 USDC" in text and "final" in text
+              and sent_calls == [], text[:300])
+        Sent.items = []
+        await bot.on_callback(Upd(uid, "wd:confirm:deadbeef"), ctx)
+        check("confirm with wrong nonce does not execute", sent_calls == [] and "no longer active" in Sent.items[-1][0])
+        Sent.items = []
+        await bot.on_callback(Upd(uid, nonce_btn), ctx)
+        text, kb = Sent.items[-1]
+        check("confirm executes exactly once and shows receipt",
+              sent_calls == [("usdc-sol", "1.9", SOL, None)] and "Withdrawal submitted" in text
+              and "wd:st:6d5c4b3a-2f1e-4d0c-9b8a-7f6e5d4c3b2a" in cbs(kb) and "withdraw_flow" not in ud,
+              str(sent_calls) + " " + text[:200])
+        Sent.items = []
+        await bot.on_callback(Upd(uid, nonce_btn), ctx)
+        check("second confirm tap does not send again", len(sent_calls) == 1, str(sent_calls))
+        Sent.items = []
+        await bot.on_callback(Upd(uid, "wd:st:6d5c4b3a-2f1e-4d0c-9b8a-7f6e5d4c3b2a"), ctx)
+        check("check status shows completed and tx hash", "Completed" in Sent.items[-1][0] and "hash123" in Sent.items[-1][0])
+
+        # typed amount + cancel
+        Sent.items = []
+        await bot.cmd_withdraw(Upd(uid), ctx)
+        await bot.on_callback(Upd(uid, f"wd:a:{sol_idx}"), ctx)
+        await bot.on_callback(Upd(uid, "wd:n:0"), ctx)
+        await bot.on_key_message(Upd(uid, text=SOL), ctx)
+        Sent.items = []
+        await bot.on_key_message(Upd(uid, text="2.25"), ctx)
+        check("typed custom amount reaches confirmation", "2.25 USDC" in Sent.items[-1][0] and "Confirm withdrawal" in Sent.items[-1][0])
+        Sent.items = []
+        await bot.on_callback(Upd(uid, "wd:cancel"), ctx)
+        check("cancel clears flow and sends nothing", "cancelled" in Sent.items[-1][0] and "withdraw_flow" not in ud
+              and len(sent_calls) == 1)
+
+        # CeFi asset sends network
+        eth_idx = next(i for i, a in enumerate(assets_state) if a["asset_id"] == "eth-cefi")
+        await bot.cmd_withdraw(Upd(uid), ctx)
+        assets_state = ud["withdraw_flow"]["assets"]
+        eth_idx = next(i for i, a in enumerate(assets_state) if a["asset_id"] == "eth-cefi")
+        await bot.on_callback(Upd(uid, f"wd:a:{eth_idx}"), ctx)
+        nets = ud["withdraw_flow"]["asset"]["networks"]
+        await bot.on_callback(Upd(uid, f"wd:n:{nets.index('ethereum')}"), ctx)
+        await bot.on_key_message(Upd(uid, text=EVM), ctx)
+        await bot.on_callback(Upd(uid, "wd:p:max"), ctx)
+        nb = next(c for c in cbs(Sent.items[-1][1]) if c.startswith("wd:confirm:"))
+        await bot.on_callback(Upd(uid, nb), ctx)
+        check("CeFi withdrawal includes chosen network", sent_calls[-1] == ("eth-cefi", "0.5", EVM, "ethereum"), str(sent_calls))
+
+        Sent.items = []
+        await bot.on_callback(Upd(uid, "wd:recent"), ctx)
+        check("recent withdrawals button formats outgoing transfers", "Recent withdrawals" in Sent.items[-1][0]
+              and "2.5 USDC" in Sent.items[-1][0] and "99" not in Sent.items[-1][0])
+
+        # other command clears state
+        await bot.cmd_withdraw(Upd(uid), ctx)
+        check("flow state stored", "withdraw_flow" in ud)
+        u2 = Upd(uid, text="/balance")
+        await bot.remember_chat(u2, ctx)
+        check("another command clears withdrawal state", "withdraw_flow" not in ud)
+        st.close()
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
 async def main() -> int:
     test_rules()
     client = TrueMarketsClient(None)
@@ -2510,6 +2861,7 @@ async def main() -> int:
     await test_deposit_feature()
     await test_migrated_user_order_sync()
     await test_referral_links()
+    await test_withdraw_feature()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     print(f"\n==== {passed}/{len(RESULTS)} checks passed ====")
     for n, ok, d in RESULTS:
