@@ -147,6 +147,7 @@ class AutoJob:
     current_symbol: str | None = None
     rotate_index: int = 0
     last_scan_at: float = 0.0
+    last_skew: dict | None = None
 
 
 class Engine:
@@ -283,6 +284,47 @@ class Engine:
             return bool(self.store.get_user_preferences(uid).get("loop_alerts", True))
         except Exception:  # noqa: BLE001
             return True
+
+    def inventory_skew_enabled(self) -> bool:
+        try:
+            uid = getattr(self.store, "user_id", "0")
+            return bool(self.store.get_user_preferences(uid).get("inventory_skew_enabled", True))
+        except Exception:  # noqa: BLE001
+            return True
+
+    def set_inventory_skew(self, enabled: bool) -> bool:
+        uid = getattr(self.store, "user_id", "0")
+        prefs = self.store.set_user_preferences(uid, inventory_skew_enabled=bool(enabled))
+        return bool(prefs.get("inventory_skew_enabled", True))
+
+    async def inventory_skew_for(self, symbol: str, mid: Decimal | None = None) -> dict:
+        """Compute live inventory skew for symbol using base vs quote available balances."""
+        sym = symbol.upper().lstrip("$")
+        enabled = self.inventory_skew_enabled()
+        ref = mid
+        if ref is None or ref <= 0:
+            try:
+                q = await self.quote(sym)
+                ref = q["mid"]
+            except Exception:  # noqa: BLE001
+                ref = D(0)
+        base_qty = D(0)
+        quote_usd = D(0)
+        try:
+            base_qty, quote_usd = await asyncio.gather(
+                self.available(sym, "sell"),
+                self.available(sym, "buy"),
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        base_val = max(D(base_qty), D(0)) * max(D(ref or 0), D(0))
+        quote_val = max(D(quote_usd), D(0))
+        skew = rules.compute_inventory_skew(base_val, quote_val)
+        skew["enabled"] = enabled
+        skew["symbol"] = sym
+        skew["base_value_usd"] = base_val
+        skew["quote_value_usd"] = quote_val
+        return skew
 
     async def _emit_loop_alert(self, kind: str, symbol: str, reason: str) -> None:
         if not self._loop_alerts_enabled():
@@ -636,11 +678,31 @@ class Engine:
         q = await warm[0]
         last = q["mid"]
         price_basis = "explicit"
+        applied_skew: dict | None = None
         if order_type == "limit":
             if price is None:
                 if post_only:
-                    px = rules.maker_price(side, q["bid"], q["ask"], last, spread_ticks=self.maker_spread_ticks)
+                    if self.inventory_skew_enabled():
+                        try:
+                            applied_skew = await self.inventory_skew_for(symbol, mid=last)
+                        except Exception:  # noqa: BLE001
+                            applied_skew = None
+                    # Never back off a closing sell just because the account holds ample USDC
+                    eff_skew = applied_skew
+                    if closing and side == "sell" and applied_skew and applied_skew.get("bias") == "heavy_quote":
+                        eff_skew = None
+                    px = rules.skewed_maker_price(
+                        side, q["bid"], q["ask"], last,
+                        base_spread_ticks=self.maker_spread_ticks,
+                        skew=eff_skew,
+                    )
                     price_basis = "maker bid" if side == "buy" else "maker ask"
+                    if applied_skew and applied_skew.get("bias") != "neutral":
+                        extra = applied_skew["buy_extra_ticks"] if side == "buy" else applied_skew["sell_extra_ticks"]
+                        if extra > 0:
+                            price_basis += f" (skew +{extra}t)"
+                        else:
+                            price_basis += " (skew tight)"
                 elif side == "buy" and q["ask"]:
                     px = rules.round_price(q["ask"], "sell")
                     price_basis = "best ask"
@@ -695,6 +757,8 @@ class Engine:
             out = await self._place_live(asset, symbol, side, order_type, qty, px, last, source)
         out["quote"] = q
         out["price_basis"] = price_basis
+        if applied_skew is not None:
+            out["inventory_skew"] = applied_skew
         return out
 
     def _place_paper(self, symbol, side, order_type, qty, px, last, source, q=None) -> dict:
@@ -968,6 +1032,114 @@ class Engine:
         job.task = asyncio.create_task(self._auto_loop(job), name=f"auto-{symbol}")
         return job
 
+    async def scan_arena_markets(self, which: str = "all", sort_by: str = "maker") -> list[dict]:
+        """Scan live orderbooks across all 20 Arena pairs (EBBO WS cache with REST fallback).
+
+        Returns list of dicts with bid, ask, mid, spread_bps, depth_usd, maker_score, top_maker.
+        """
+        assets = await self.client.arena_assets()
+        syms = [s for s in ARENA_SYMBOLS if which != "10x" or s in LOW_LIQ_SYMBOLS]
+        now = time.time()
+
+        async def _inspect(sym: str) -> dict:
+            a = assets.get(sym)
+            tradeable = bool(a and a.get("tradeable", False))
+            book = None
+            try:
+                book = await self.client.book(sym, max_age=180, wait=0.25)
+            except Exception:  # noqa: BLE001
+                book = None
+            bid = D(book["bid"]) if book and book.get("bid") else None
+            ask = D(book["ask"]) if book and book.get("ask") else None
+            bid_sz = D(book["bid_size"]) if book and book.get("bid_size") else None
+            ask_sz = D(book["ask_size"]) if book and book.get("ask_size") else None
+            last_trade = D(book["last_trade"]) if book and book.get("last_trade") else None
+            change_24h = None
+            source = "book" if (bid or ask) else "none"
+            mid: Decimal | None = None
+            spread_bps: Decimal | None = None
+            depth_usd: Decimal | None = None
+
+            if bid and ask and bid > 0 and ask >= bid:
+                mid = (bid + ask) / 2
+                if mid > 0:
+                    spread_bps = ((ask - bid) / mid) * D("10000")
+            elif bid or ask:
+                mid = bid or ask
+            else:
+                try:
+                    p = await self.client.price(sym)
+                    mid = D(p["last"])
+                    change_24h = p.get("change_24h_pct")
+                    source = "rest"
+                except Exception:  # noqa: BLE001
+                    source = "none"
+
+            if bid and bid_sz and ask and ask_sz:
+                depth_usd = bid * bid_sz + ask * ask_sz
+            elif bid and bid_sz:
+                depth_usd = bid * bid_sz
+            elif ask and ask_sz:
+                depth_usd = ask * ask_sz
+
+            maker_score = 0.0
+            if tradeable and bid and ask and spread_bps is not None and spread_bps <= D("500"):
+                rec = float((book or {}).get("received_at") or 0.0)
+                age_sec = max(0.0, now - rec) if rec > 0 else 60.0
+                fresh_bonus = max(0.0, 20.0 - min(age_sec, 20.0))
+                has_trade_bonus = 10.0 if last_trade else 0.0
+                mult_bonus = 5.0 if sym in LOW_LIQ_SYMBOLS else 0.0
+                depth_bonus = min(30.0, float(depth_usd) / 500.0) if depth_usd and depth_usd > 0 else 0.0
+                maker_score = 1000.0 / (1.0 + float(spread_bps)) + fresh_bonus + has_trade_bonus + mult_bonus + depth_bonus
+
+            return {
+                "symbol": sym,
+                "tradeable": tradeable,
+                "is_10x": sym in LOW_LIQ_SYMBOLS,
+                "bid": bid,
+                "ask": ask,
+                "mid": mid,
+                "spread_bps": spread_bps,
+                "bid_size": bid_sz,
+                "ask_size": ask_sz,
+                "depth_usd": depth_usd,
+                "last_trade": last_trade,
+                "change_24h_pct": change_24h,
+                "source": source,
+                "maker_score": maker_score,
+                "top_maker": False,
+            }
+
+        rows = list(await asyncio.gather(*(_inspect(s) for s in syms)))
+        # Highlight top 3 pairs best suited for 3x Maker-First quoting right now
+        eligible = [r for r in rows if r["maker_score"] > 0]
+        eligible.sort(key=lambda r: (-r["maker_score"], r["spread_bps"] if r["spread_bps"] is not None else D("999999"), r["symbol"]))
+        for r in eligible[:3]:
+            r["top_maker"] = True
+
+        sb = (sort_by or "maker").strip().lower()
+        if sb == "spread":
+            rows.sort(key=lambda r: (
+                0 if (r["tradeable"] and r["spread_bps"] is not None) else 1,
+                r["spread_bps"] if r["spread_bps"] is not None else D("999999"),
+                r["symbol"],
+            ))
+        elif sb == "depth":
+            rows.sort(key=lambda r: (
+                0 if (r["tradeable"] and r["depth_usd"] is not None and r["depth_usd"] > 0) else 1,
+                -(r["depth_usd"] if r["depth_usd"] is not None else D(-1)),
+                r["spread_bps"] if r["spread_bps"] is not None else D("999999"),
+                r["symbol"],
+            ))
+        else:
+            rows.sort(key=lambda r: (
+                0 if r["maker_score"] > 0 else (1 if r["tradeable"] else 2),
+                -r["maker_score"],
+                r["spread_bps"] if r["spread_bps"] is not None else D("999999"),
+                r["symbol"],
+            ))
+        return rows
+
     async def scan_top_arena_pairs(self, top_n: int = 3, max_spread_bps: Decimal = D("500")) -> list[dict]:
         """Scan live True Markets Arena orderbooks across the 20 pairs and rank by spread quality & activity."""
         top_n = max(1, min(int(top_n), len(ARENA_SYMBOLS)))
@@ -1174,6 +1346,7 @@ class Engine:
     async def _auto_buy(self, job: AutoJob) -> tuple[dict | None, str | None]:
         """Place and wait for a cycle buy using the job's strategy ('maker' or 'taker')."""
         sym = job.current_symbol or job.symbol
+        buy_requotes = 0
         if job.strategy == "maker":
             attempts = max(1, self.maker_max_requotes + 1)
             for attempt in range(attempts):
@@ -1181,6 +1354,8 @@ class Engine:
                     return None, "stopped"
                 job.state = f"maker buying ({attempt + 1}/{attempts})"
                 buy = await self.place(sym, "buy", "limit", usd_amount=job.usd_per_trade, source="auto", post_only=True)
+                if buy.get("inventory_skew") is not None:
+                    job.last_skew = buy["inventory_skew"]
                 cur, drifted = await self._wait_fill_or_drift(
                     job, buy["id"], sym, "buy", buy["price"], self.maker_requote_sec, requote_on_drift=True)
                 if job.shutdown_requested or self.kill_switch:
@@ -1190,6 +1365,7 @@ class Engine:
                         except TradeError:
                             pass
                     if cur and cur["filled_qty"] > 0:
+                        cur["requotes"] = buy_requotes
                         return cur, None
                     return None, "shutdown" if job.shutdown_requested else "kill switch"
                 if cur["status"] != "complete":
@@ -1200,7 +1376,13 @@ class Engine:
                             log.warning("cancel maker buy failed: %s", exc)
                             cur = await self.get_order(buy["id"]) or cur
                 if cur["filled_qty"] > 0:
+                    cur["requotes"] = buy_requotes
                     return cur, None
+                buy_requotes += 1
+                try:
+                    self.store.update_order(buy["id"], requote_count=1)
+                except Exception:  # noqa: BLE001
+                    pass
                 if job.stop_requested:
                     return None, "stopped"
                 if attempt + 1 < attempts:
@@ -1428,9 +1610,12 @@ class Engine:
                 if job.position_qty == 0:
                     job.buy_price = None
                 self._persist_job(job, active=1)
+                cyc_spread_bps = (((sell_px - buy_px) / buy_px) * D("10000")).quantize(D("0.01")) if buy_px > 0 else D(0)
+                cyc_requotes = int(cur.get("requotes") or 0) + int(scur.get("requotes") or 0)
                 self.store.insert_cycle(mode=self.mode, symbol=sym, buy_order_id=cur["id"], sell_order_id=scur["id"],
                                         qty=fmt(filled), buy_price=fmt(buy_px), sell_price=fmt(sell_px), pnl=fmt(pnl),
-                                        points=fmt(pts), status="done")
+                                        points=fmt(pts), status="done", spread_bps=fmt(cyc_spread_bps),
+                                        requote_count=cyc_requotes)
                 await self.say(
                     f"{tag}🔁 {sym} cycle #{job.cycles_done} done ({job.strategy})\n"
                     f"Buy {fmt(filled)} @ {fmt(buy_px)} ({buy_liq})\n"
@@ -1488,6 +1673,7 @@ class Engine:
         sell_points = D(0)
         kinds: set[str] = set()
         last_id = None
+        sell_requotes = 0
 
         def dust(x: Decimal) -> bool:
             return x <= 0 or x * buy_px < D("1.00") or rules.round_qty(x, buy_px, "floor") <= 0
@@ -1528,6 +1714,8 @@ class Engine:
             q = await sell_qty()
             try:
                 sell = await self.place(sym, "sell", kind, qty=q, source="auto", closing=True, post_only=is_maker)
+                if sell.get("inventory_skew") is not None:
+                    job.last_skew = sell["inventory_skew"]
             except TradeError as exc:
                 err = str(exc)
                 log.warning("auto sell %s(maker=%s) %s failed: %s", kind, is_maker, sym, err)
@@ -1546,6 +1734,12 @@ class Engine:
                     cur = await self.get_order(sell["id"]) or cur
             if cur and cur["status"] in ("failed", "canceled") and cur["filled_qty"] <= 0:
                 err = err or f"{kind} sell {cur['status']}"
+                if is_maker and cur["status"] == "canceled":
+                    sell_requotes += 1
+                    try:
+                        self.store.update_order(sell["id"], requote_count=1)
+                    except Exception:  # noqa: BLE001
+                        pass
             take(cur, "maker limit" if is_maker else kind)
         if filled_total <= 0:
             job.position_qty = qty
@@ -1562,7 +1756,7 @@ class Engine:
             order_desc = "+".join(sorted(kinds))
         return {"id": last_id, "filled_qty": filled_total, "avg_price": proceeds / filled_total,
                 "price": None, "liquidity": liq, "maker_notional": maker_notional,
-                "points": sell_points, "type": order_desc}, None
+                "points": sell_points, "type": order_desc, "requotes": sell_requotes}, None
 
     async def auto_stop(self, symbol: str | None = None) -> list[str]:
         targets = list(self.jobs) if not symbol or symbol.lower() == "all" else [symbol.upper().lstrip("$")]
@@ -1627,8 +1821,10 @@ class Engine:
                 "held": {j.symbol: fmt(j.position_qty) for j in jobs if j.position_qty > 0}}
 
     def auto_status(self) -> list[dict]:
+        skew_on = self.inventory_skew_enabled()
         return [{"symbol": j.symbol, "usd": j.usd_per_trade, "delay": j.delay_sec, "max_cycles": j.max_cycles,
                  "done": j.cycles_done, "state": j.state, "held": j.position_qty, "strategy": j.strategy,
                  "rotate": j.rotate, "rotate_top_n": j.rotate_top_n,
-                 "current_symbol": j.current_symbol, "rotate_pairs": list(j.rotate_pairs)}
+                 "current_symbol": j.current_symbol, "rotate_pairs": list(j.rotate_pairs),
+                 "skew_enabled": skew_on, "last_skew": j.last_skew}
                 for j in self.jobs.values()]

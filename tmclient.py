@@ -133,9 +133,13 @@ class TrueMarketsClient:
                 return None
 
         info = d.get("info") or {}
+        bb = info.get("best_bid") or {}
+        ba = info.get("best_ask") or {}
         self._bbo[sym] = {
-            "bid": dec((info.get("best_bid") or {}).get("price")),
-            "ask": dec((info.get("best_ask") or {}).get("price")),
+            "bid": dec(bb.get("price")),
+            "ask": dec(ba.get("price")),
+            "bid_size": dec(bb.get("quantity") or bb.get("size") or bb.get("qty") or bb.get("amount")),
+            "ask_size": dec(ba.get("quantity") or ba.get("size") or ba.get("qty") or ba.get("amount")),
             "last_trade": dec((info.get("last_trade") or {}).get("price")),
             "received_at": time.time(),
             "event_timestamp": info.get("last_update"),
@@ -164,6 +168,8 @@ class TrueMarketsClient:
                 return None
 
         self._bbo[sym] = {"bid": dec(x.get("bid")), "ask": dec(x.get("ask")),
+                          "bid_size": dec(x.get("bid_size") or x.get("bid_qty")),
+                          "ask_size": dec(x.get("ask_size") or x.get("ask_qty")),
                           "last_trade": dec(x.get("last_trade_price")), "received_at": time.time(),
                           "event_timestamp": x.get("event_timestamp")}
         ev, self._bbo_seen = self._bbo_seen, asyncio.Event()

@@ -3126,6 +3126,300 @@ async def test_leaderboard_rotation_alerts_presets():
             except FileNotFoundError:
                 pass
 
+
+async def test_markets_skew_execution_export() -> None:
+    print("\n== 16. /markets scanner, Inventory-Aware Maker Skew, /execution telemetry & /export CSV ==")
+    import csv as _csv
+    import io as _io
+    import json as _json
+    import tempfile as _tf
+    from datetime import datetime as _dt, timezone as _tz
+    from types import SimpleNamespace as _NS
+    import bot as bot_mod
+
+    # --- A. Inventory-Aware Maker Skew math (pure rules) ---
+    sk_zero = rules.compute_inventory_skew(D("0"), D("0"))
+    check("Skew zero balance returns neutral with 0 ticks",
+          sk_zero["bias"] == "neutral" and sk_zero["buy_extra_ticks"] == 0 and sk_zero["sell_extra_ticks"] == 0)
+
+    sk_neutral = rules.compute_inventory_skew(D("50"), D("50"))
+    check("Skew 50/50 balance is neutral",
+          sk_neutral["bias"] == "neutral" and sk_neutral["buy_extra_ticks"] == 0 and sk_neutral["sell_extra_ticks"] == 0)
+
+    sk_base = rules.compute_inventory_skew(D("85"), D("15"))
+    check("Skew heavy base (85/15) backs off bid and tightens ask",
+          sk_base["bias"] == "heavy_base" and sk_base["buy_extra_ticks"] >= 2
+          and sk_base["sell_extra_ticks"] == 0 and sk_base["sell_tighten"] is True, f"got={sk_base}")
+
+    sk_quote = rules.compute_inventory_skew(D("10"), D("90"))
+    check("Skew heavy quote (10/90) backs off ask and tightens bid",
+          sk_quote["bias"] == "heavy_quote" and sk_quote["sell_extra_ticks"] >= 2
+          and sk_quote["buy_extra_ticks"] == 0 and sk_quote["buy_tighten"] is True, f"got={sk_quote}")
+
+    # Strict non-crossing invariant even on 1-tick tight book (bucket 5 tick=0.001)
+    bid_p, ask_p, mid_p = D("140.000"), D("140.001"), D("140.0005")
+    px_buy_base = rules.skewed_maker_price("buy", bid_p, ask_p, mid_p, base_spread_ticks=1, skew=sk_base)
+    px_sell_base = rules.skewed_maker_price("sell", bid_p, ask_p, mid_p, base_spread_ticks=2, skew=sk_base)
+    check("Heavy base backs off bid below normal maker bid and never crosses ask",
+          px_buy_base < bid_p and px_buy_base < ask_p, f"px_buy_base={px_buy_base}")
+    check("Heavy base tightens ask to best ask and strictly above best bid",
+          px_sell_base == ask_p and px_sell_base > bid_p, f"px_sell_base={px_sell_base}")
+
+    px_buy_quote = rules.skewed_maker_price("buy", bid_p, ask_p, mid_p, base_spread_ticks=2, skew=sk_quote)
+    px_sell_quote = rules.skewed_maker_price("sell", bid_p, ask_p, mid_p, base_spread_ticks=1, skew=sk_quote)
+    check("Heavy quote tightens bid to best bid and strictly below best ask",
+          px_buy_quote == bid_p and px_buy_quote < ask_p, f"px_buy_quote={px_buy_quote}")
+    check("Heavy quote backs off ask above normal maker ask and never crosses bid",
+          px_sell_quote > ask_p and px_sell_quote > bid_p, f"px_sell_quote={px_sell_quote}")
+
+    # --- B. tmclient _ingest_ebbo captures bid_size / ask_size ---
+    tm_tmp = TrueMarketsClient(None)
+    tm_tmp._ingest_ebbo(_json.dumps({
+        "channel": "EBBO",
+        "update": "SNAPSHOT",
+        "data": {
+            "symbol": "NVDAC-USD",
+            "info": {
+                "best_bid": {"price": "140.00", "quantity": "25.5"},
+                "best_ask": {"price": "140.05", "quantity": "30.0"},
+                "last_trade": {"price": "140.02"},
+                "last_update": 123456,
+            },
+        },
+    }))
+    b_ing = tm_tmp._bbo.get("NVDAC") or {}
+    check("EBBO ingest captures bid_size & ask_size",
+          b_ing.get("bid_size") == D("25.5") and b_ing.get("ask_size") == D("30.0"), f"got={b_ing}")
+    await tm_tmp.close()
+
+    # --- C. /markets Live Market & Spread Scanner + Engine skew + /execution + /export ---
+    tmp_db = _tf.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp_db.close()
+    try:
+        st = Store(tmp_db.name)
+        now_ts = _dt(2026, 12, 25, 12, 0, 0, tzinfo=_tz.utc).timestamp()
+
+        class _ScannerClient:
+            has_key = False
+            async def arena_assets(self, max_age=60):
+                return {
+                    "NVDAC": {"symbol": "NVDAC", "name": "Nvidia", "tradeable": True, "order_types": ["limit", "market"]},
+                    "TSLAC": {"symbol": "TSLAC", "name": "Tesla", "tradeable": True, "order_types": ["limit", "market"]},
+                    "GOOGLC": {"symbol": "GOOGLC", "name": "Google", "tradeable": True, "order_types": ["limit", "market"]},
+                    "AMZNC": {"symbol": "AMZNC", "name": "Amazon", "tradeable": True, "order_types": ["limit", "market"]},
+                    "COINX": {"symbol": "COINX", "name": "Coin", "tradeable": False, "order_types": ["limit"]},
+                }
+            async def book(self, sym, max_age=180, wait=2.0):
+                books = {
+                    # Tightest spread: 1.43 bps, moderate depth ($5,600)
+                    "NVDAC": {"bid": D("140.00"), "ask": D("140.02"), "bid_size": D("20"), "ask_size": D("20"),
+                              "last_trade": D("140.01"), "received_at": time.time()},
+                    # Medium spread: 10 bps, HUGE depth ($250,000)
+                    "TSLAC": {"bid": D("250.00"), "ask": D("250.25"), "bid_size": D("500"), "ask_size": D("500"),
+                              "last_trade": D("250.10"), "received_at": time.time()},
+                    # Wider spread: 20 bps, small depth ($1,000)
+                    "GOOGLC": {"bid": D("100.00"), "ask": D("100.20"), "bid_size": D("5"), "ask_size": D("5"),
+                               "last_trade": D("100.05"), "received_at": time.time()},
+                    # Cold book -> triggers REST fallback
+                    "AMZNC": None,
+                }
+                return books.get(sym)
+            async def price(self, sym, max_age=5):
+                return {"last": D("185.50"), "change_24h_pct": D("1.25")}
+
+        ust = st.for_user("7777")
+        eng = Engine(_ScannerClient(), ust, dry_run_default=True)
+
+        # 1. /markets ranking modes
+        rows_maker = await eng.scan_arena_markets(which="all", sort_by="maker")
+        rows_spread = await eng.scan_arena_markets(which="all", sort_by="spread")
+        rows_depth = await eng.scan_arena_markets(which="all", sort_by="depth")
+        check("/markets maker sort puts tightest active pair first and marks top 3",
+              rows_maker[0]["symbol"] == "NVDAC" and sum(1 for r in rows_maker if r["top_maker"]) == 3,
+              f"top={[r['symbol'] for r in rows_maker[:4]]}")
+        check("/markets spread sort orders by spread_bps ascending",
+              [r["symbol"] for r in rows_spread[:3]] == ["NVDAC", "TSLAC", "GOOGLC"],
+              f"spread={[r['symbol'] for r in rows_spread[:3]]}")
+        check("/markets depth sort puts highest USD depth first",
+              rows_depth[0]["symbol"] == "TSLAC" and rows_depth[0]["depth_usd"] > D("200000"),
+              f"depth0={rows_depth[0]['symbol']} {rows_depth[0]['depth_usd']}")
+        amz_row = next(r for r in rows_maker if r["symbol"] == "AMZNC")
+        check("/markets uses REST price fallback when book is cold",
+              amz_row["source"] == "rest" and amz_row["mid"] == D("185.50") and amz_row["spread_bps"] is None)
+
+        m_txt, m_syms = await bot_mod.markets_text(eng, "all", sort_by="depth")
+        m_kb = bot_mod.markets_keyboard(m_syms, which="all", sort_by="depth")
+        m_cbs = [b.callback_data for row in m_kb.inline_keyboard for b in row]
+        check("/markets view renders Live Market & Spread Scanner with top maker picks",
+              "Live Market &amp; Spread Scanner" in m_txt and "Best for 3× Maker now" in m_txt and "NVDAC" in m_txt)
+        check("/markets keyboard has sort toggles, Refresh, Auto Trade & Auto-Rotate",
+              "m:all:maker" in m_cbs and "m:all:spread" in m_cbs and "m:all:depth" in m_cbs
+              and "auto" in m_cbs and "arot:menu" in m_cbs)
+
+        # 2. Engine Inventory-Aware Maker Skew persistence & quoting
+        check("Inventory skew defaults to ON", eng.inventory_skew_enabled() is True)
+        eng.set_inventory_skew(False)
+        check("Inventory skew toggles OFF and persists in SQLite",
+              eng.inventory_skew_enabled() is False and st.get_user_preferences("7777")["inventory_skew_enabled"] is False)
+        eng.set_inventory_skew(True)
+        check("Inventory skew toggles back ON", eng.inventory_skew_enabled() is True)
+
+        # Simulate heavy base in dry-run (buy $8,500 of NVDAC out of $10,000 paper USDC)
+        eng.set_limit("max_order", D("20000"))
+        eng.set_limit("max_vol", D("30000"))
+        ust.insert_order(id="dry-heavy-1", mode="dry", symbol="NVDAC", side="buy", type="limit",
+                         price="140.00", qty="60", filled_qty="60", avg_price="140.00",
+                         status="complete", liquidity="maker", source="manual")
+        sk_live = await eng.inventory_skew_for("NVDAC", mid=D("140.01"))
+        check("Engine computes heavy_base skew from dry-run inventory",
+              sk_live["bias"] == "heavy_base" and sk_live["buy_extra_ticks"] >= 2, f"got={sk_live}")
+
+        o_skew_on = await eng.place("NVDAC", "buy", "limit", usd_amount=D("14"), source="auto", post_only=True)
+        check("Maker buy backs off below best bid when heavy base & skew ON",
+              o_skew_on["price"] < D("140.00") and "skew +" in o_skew_on["price_basis"],
+              f"px={o_skew_on['price']} basis={o_skew_on['price_basis']}")
+        await eng.cancel(o_skew_on["id"])
+
+        eng.set_inventory_skew(False)
+        o_skew_off = await eng.place("NVDAC", "buy", "limit", usd_amount=D("14"), source="auto", post_only=True)
+        check("Maker buy rests at exact best bid when skew OFF",
+              o_skew_off["price"] == D("140.00"), f"px={o_skew_off['price']}")
+        await eng.cancel(o_skew_off["id"])
+        eng.set_inventory_skew(True)
+
+        sk_txt, sk_kb = await bot_mod.skew_view(eng)
+        sk_cbs = [b.callback_data for row in sk_kb.inline_keyboard for b in row]
+        check("/skew view renders status and toggle button",
+              "Inventory-Aware Maker Skew" in sk_txt and "skew:toggle" in sk_cbs)
+        check("auto_status_text displays Maker Skew state",
+              "Maker Skew:" in bot_mod.auto_status_text(eng))
+
+        # 3. /execution Quality Telemetry (zero-trade, live metrics, timeframes, legacy rows)
+        t_empty = ust.execution_telemetry(mode="live", timeframe="all", now=now_ts)
+        check("Execution telemetry handles zero live trades without division-by-zero",
+              t_empty["total_fills"] == 0 and t_empty["maker_fill_rate_pct"] is None
+              and t_empty["avg_spread_captured_bps"] is None and t_empty["requote_to_fill_ratio"] is None)
+
+        exec_empty_txt, _ = await bot_mod.execution_view(eng, "all")
+        check("/execution view shows dry-run preview note when no live fills exist",
+              "No live fills recorded" in exec_empty_txt and "Dry-run preview" in exec_empty_txt)
+
+        # Insert realistic live orders & cycles across today, 3d ago, and 20d ago
+        ust.insert_order(id="lv-1", mode="live", symbol="NVDAC", side="buy", type="limit",
+                         price="140.00", qty="1", filled_qty="1", avg_price="140.00", fee="0.01",
+                         status="complete", liquidity="maker", maker_notional="140.00", source="auto")
+        ust.set_updated_at("lv-1", now_ts - 600)
+        ust.insert_order(id="lv-2", mode="live", symbol="NVDAC", side="sell", type="limit",
+                         price="140.28", qty="1", filled_qty="1", avg_price="140.28", fee="0.01",
+                         status="complete", liquidity="maker", maker_notional="140.28", realized_pnl="0.28", source="auto")
+        ust.set_updated_at("lv-2", now_ts - 300)
+        # 2 canceled requote orders today
+        ust.insert_order(id="lv-rq1", mode="live", symbol="NVDAC", side="buy", type="limit",
+                         price="139.98", qty="1", filled_qty="0", status="canceled", source="auto", requote_count=1)
+        ust.set_updated_at("lv-rq1", now_ts - 650)
+        ust.insert_order(id="lv-rq2", mode="live", symbol="NVDAC", side="sell", type="limit",
+                         price="140.30", qty="1", filled_qty="0", status="canceled", source="auto", requote_count=1)
+        ust.set_updated_at("lv-rq2", now_ts - 350)
+        # Cycle today with explicit spread_bps = 20.00
+        ust.insert_cycle(mode="live", symbol="NVDAC", buy_order_id="lv-1", sell_order_id="lv-2",
+                         qty="1", buy_price="140.00", sell_price="140.28", pnl="0.28", points="840.84",
+                         status="done", spread_bps="20.00", requote_count=2, created_at=now_ts - 300)
+
+        # Older taker fill (20 days ago) + legacy cycle (no spread_bps stored -> computed from buy/sell price = 10 bps)
+        ust.insert_order(id="lv-old", mode="live", symbol="TSLAC", side="buy", type="market",
+                         price="200.00", qty="1", filled_qty="1", avg_price="200.00", fee="0.05",
+                         status="complete", liquidity="taker", maker_notional="0", source="manual")
+        ust.set_updated_at("lv-old", now_ts - 20 * 86400)
+        ust.insert_cycle(mode="live", symbol="TSLAC", buy_order_id="lv-old", sell_order_id="lv-old-s",
+                         qty="1", buy_price="200.00", sell_price="200.20", pnl="0.20", points="200",
+                         status="done", created_at=now_ts - 20 * 86400)
+
+        t_today = ust.execution_telemetry(mode="live", timeframe="today", now=now_ts)
+        check("Execution telemetry (today) computes 100% maker rate, 20bps spread, 1.0x requote ratio",
+              t_today["total_fills"] == 2 and t_today["maker_fills"] == 2
+              and t_today["maker_fill_rate_pct"] == D("100")
+              and t_today["avg_spread_captured_bps"] == D("20.00")
+              and t_today["requote_to_fill_ratio"] == D("1")
+              and t_today["effective_multiplier"] == D("3"),
+              f"got={t_today}")
+
+        t_all = ust.execution_telemetry(mode="live", timeframe="all", now=now_ts)
+        check("Execution telemetry (all-time) blends maker + taker and computes legacy cycle spread",
+              t_all["total_fills"] == 3 and t_all["maker_fills"] == 2 and t_all["taker_fills"] == 1
+              and t_all["completed_cycles"] == 2
+              and abs(t_all["avg_spread_captured_bps"] - D("15")) < D("0.01")
+              and t_all["est_points_gain"] == t_all["maker_volume_usd"] * D(2),
+              f"got={t_all}")
+
+        exec_txt, exec_kb = await bot_mod.execution_view(eng, "all")
+        exec_cbs = [b.callback_data for row in exec_kb.inline_keyboard for b in row]
+        check("/execution view formats maker rate, spread, requote ratio & 3x impact",
+              "Maker Fill Rate:" in exec_txt and "Avg Spread Captured:" in exec_txt
+              and "Requote-to-Fill Ratio:" in exec_txt and "Arena Points Impact" in exec_txt
+              and "exec:today" in exec_cbs and "exec:7d" in exec_cbs and "exec:all" in exec_cbs)
+
+        # 4. /export One-Tap CSV Trade Export
+        counts = ust.export_trade_counts(now=now_ts)
+        check("export_trade_counts returns exact live/all/30d counts",
+              counts["live"] == 3 and counts["all"] == 4 and counts["30d"] == 4, f"counts={counts}")
+
+        csv_bytes, row_cnt, fname = ust.export_trades_csv(scope="live", now=now_ts)
+        check("export_trades_csv filename uses YYYYMMDD UTC format",
+              fname == "truemarket-trades-20261225.csv" and row_cnt == 3, f"fname={fname} cnt={row_cnt}")
+        parsed = list(_csv.reader(_io.StringIO(csv_bytes.decode("utf-8"))))
+        expected_hdr = [
+            "timestamp_utc", "mode", "pair", "side", "order_type", "role_maker_taker",
+            "price", "filled_qty", "notional_usd", "fee_usd", "realized_pnl_usd", "order_id",
+        ]
+        check("CSV header matches required 12 columns exactly",
+              parsed[0] == expected_hdr and len(parsed) == 4, f"hdr={parsed[0]} rows={len(parsed)-1}")
+        check("CSV rows are chronological and preserve maker/taker role & PnL",
+              parsed[1][11] == "lv-old" and parsed[1][5] == "taker"
+              and parsed[3][11] == "lv-2" and parsed[3][5] == "maker" and parsed[3][10] == "0.28",
+              f"row1={parsed[1]} row3={parsed[3]}")
+
+        # Empty export for a fresh user must NOT send a broken file
+        empty_eng = Engine(_ScannerClient(), st.for_user("8888"), dry_run_default=True)
+        sent_docs = []
+        sent_replies = []
+        class _FakeMsg:
+            async def reply_document(self, document, filename, caption=None):
+                sent_docs.append((filename, document.read(), caption))
+            async def reply_text(self, text, **kw):
+                sent_replies.append(text)
+        fake_upd_empty = _NS(callback_query=None, effective_message=_FakeMsg())
+        await bot_mod.send_export_csv(fake_upd_empty, empty_eng, scope="live")
+        check("/export with 0 trades replies cleanly without sending an empty CSV",
+              len(sent_docs) == 0 and len(sent_replies) == 1 and "No filled trades found" in sent_replies[0])
+
+        fake_upd_live = _NS(callback_query=None, effective_message=_FakeMsg())
+        await bot_mod.send_export_csv(fake_upd_live, eng, scope="live")
+        check("/export with trades sends downloadable UTF-8 CSV document",
+              len(sent_docs) == 1 and sent_docs[0][0].startswith("truemarket-trades-")
+              and b"timestamp_utc,mode,pair" in sent_docs[0][1])
+
+        # --- D. Main menu, Auto Trade menu, and COMMANDS registration ---
+        menu_kb = bot_mod.main_menu(eng, owner=False, admin=False)
+        menu_cbs = [b.callback_data for row in menu_kb.inline_keyboard for b in row]
+        check("Main menu includes Execution & Export CSV buttons",
+              "exec:all" in menu_cbs and "export:menu" in menu_cbs)
+
+        auto_kb = bot_mod.auto_market_keyboard(eng)
+        auto_cbs = [b.callback_data for row in auto_kb.inline_keyboard for b in row]
+        check("Auto Trade menu includes Maker Skew toggle button",
+              "askew:toggle" in auto_cbs)
+
+        check("All 4 new commands registered in bot.COMMANDS",
+              all(c in bot_mod.COMMANDS for c in ("markets", "skew", "execution", "export", "status")))
+
+        st.close()
+    finally:
+        for ext in ("", "-wal", "-shm"):
+            try:
+                os.unlink(tmp_db.name + ext)
+            except FileNotFoundError:
+                pass
+
 async def main() -> int:
     test_rules()
     client = TrueMarketsClient(None)
@@ -3148,6 +3442,7 @@ async def main() -> int:
     await test_referral_links()
     await test_withdraw_feature()
     await test_leaderboard_rotation_alerts_presets()
+    await test_markets_skew_execution_export()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     print(f"\n==== {passed}/{len(RESULTS)} checks passed ====")
     for n, ok, d in RESULTS:

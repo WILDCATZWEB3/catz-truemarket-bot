@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import base64
+import csv
 import hashlib
+import io
 import re
 import secrets
 import sqlite3
@@ -267,6 +269,7 @@ CREATE TABLE IF NOT EXISTS user_preferences (
   daily_recap INTEGER NOT NULL DEFAULT 1,
   recap_last_sent_day TEXT,
   active_preset TEXT,
+  inventory_skew_enabled INTEGER NOT NULL DEFAULT 1,
   updated_at REAL NOT NULL
 );
 """
@@ -346,8 +349,18 @@ class Store:
         if "current_symbol" not in loop_cols:
             self.conn.execute("ALTER TABLE auto_loops ADD COLUMN current_symbol TEXT")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_auto_loops_active ON auto_loops(active, user_id)")
+        if "requote_count" not in cols:
+            self.conn.execute("ALTER TABLE orders ADD COLUMN requote_count INTEGER NOT NULL DEFAULT 0")
+        cyc_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(cycles)").fetchall()}
+        if "requote_count" not in cyc_cols:
+            self.conn.execute("ALTER TABLE cycles ADD COLUMN requote_count INTEGER NOT NULL DEFAULT 0")
+        if "spread_bps" not in cyc_cols:
+            self.conn.execute("ALTER TABLE cycles ADD COLUMN spread_bps TEXT")
         self.conn.executescript(REFERRAL_SCHEMA)
         self.conn.executescript(PREFERENCES_SCHEMA)
+        pref_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(user_preferences)").fetchall()}
+        if "inventory_skew_enabled" not in pref_cols:
+            self.conn.execute("ALTER TABLE user_preferences ADD COLUMN inventory_skew_enabled INTEGER NOT NULL DEFAULT 1")
 
     def close(self) -> None:
         with self._lock:
@@ -955,7 +968,7 @@ class Store:
         with self._lock:
             row = self.conn.execute(
                 "SELECT user_id, leaderboard_public, loop_alerts, daily_recap, recap_last_sent_day, "
-                "active_preset, updated_at FROM user_preferences WHERE user_id=?",
+                "active_preset, inventory_skew_enabled, updated_at FROM user_preferences WHERE user_id=?",
                 (uid,)).fetchone()
         if not row:
             return {
@@ -965,8 +978,10 @@ class Store:
                 "daily_recap": True,
                 "recap_last_sent_day": None,
                 "active_preset": None,
+                "inventory_skew_enabled": True,
                 "updated_at": 0.0,
             }
+        skew_val = row["inventory_skew_enabled"]
         return {
             "user_id": uid,
             "leaderboard_public": bool(row["leaderboard_public"]),
@@ -974,6 +989,7 @@ class Store:
             "daily_recap": bool(row["daily_recap"]),
             "recap_last_sent_day": row["recap_last_sent_day"],
             "active_preset": row["active_preset"],
+            "inventory_skew_enabled": True if skew_val is None else bool(skew_val),
             "updated_at": float(row["updated_at"] or 0.0),
         }
 
@@ -985,16 +1001,18 @@ class Store:
         recap = int(bool(fields["daily_recap"])) if "daily_recap" in fields else int(cur["daily_recap"])
         last_day = fields["recap_last_sent_day"] if "recap_last_sent_day" in fields else cur["recap_last_sent_day"]
         preset = fields["active_preset"] if "active_preset" in fields else cur["active_preset"]
+        inv_skew = int(bool(fields["inventory_skew_enabled"])) if "inventory_skew_enabled" in fields else int(cur["inventory_skew_enabled"])
         now = time.time()
         with self._lock:
             self.conn.execute(
                 "INSERT INTO user_preferences(user_id, leaderboard_public, loop_alerts, daily_recap, "
-                "recap_last_sent_day, active_preset, updated_at) VALUES(?,?,?,?,?,?,?) "
+                "recap_last_sent_day, active_preset, inventory_skew_enabled, updated_at) VALUES(?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(user_id) DO UPDATE SET "
                 "leaderboard_public=excluded.leaderboard_public, loop_alerts=excluded.loop_alerts, "
                 "daily_recap=excluded.daily_recap, recap_last_sent_day=excluded.recap_last_sent_day, "
-                "active_preset=excluded.active_preset, updated_at=excluded.updated_at",
-                (uid, lb_pub, loop_al, recap, last_day, preset, now))
+                "active_preset=excluded.active_preset, inventory_skew_enabled=excluded.inventory_skew_enabled, "
+                "updated_at=excluded.updated_at",
+                (uid, lb_pub, loop_al, recap, last_day, preset, inv_skew, now))
             self.conn.commit()
         return self.get_user_preferences(uid)
 
@@ -1171,6 +1189,187 @@ class Store:
         }
 
 
+
+    # ---------------- execution quality telemetry & CSV export ----------------
+    def execution_telemetry(self, mode: str = "live", timeframe: str = "all",
+                            user_id: str | None = None, now: float | None = None) -> dict:
+        """Compute execution quality metrics from real orders & cycles history."""
+        tf_norm, since = _timeframe_since(timeframe, now)
+        with self._lock:
+            o_q = "SELECT * FROM orders WHERE mode=?"
+            o_args: list = [mode]
+            if user_id is not None:
+                o_q += " AND user_id=?"
+                o_args.append(str(user_id))
+            if since is not None:
+                o_q += " AND COALESCE(updated_at, created_at) >= ?"
+                o_args.append(float(since))
+            order_rows = [dict(r) for r in self.conn.execute(o_q, o_args).fetchall()]
+
+            c_q = "SELECT * FROM cycles WHERE mode=?"
+            c_args: list = [mode]
+            if user_id is not None:
+                c_q += " AND user_id=?"
+                c_args.append(str(user_id))
+            if since is not None:
+                c_q += " AND created_at >= ?"
+                c_args.append(float(since))
+            cycle_rows = [dict(r) for r in self.conn.execute(c_q, c_args).fetchall()]
+
+        total_fills = 0
+        maker_fills = 0
+        taker_fills = 0
+        mixed_fills = 0
+        total_vol = Decimal(0)
+        maker_vol = Decimal(0)
+        taker_vol = Decimal(0)
+        order_requotes = 0
+
+        for o in order_rows:
+            try:
+                order_requotes += max(0, int(o.get("requote_count") or 0))
+            except (TypeError, ValueError):
+                pass
+            fq = _dec(o.get("filled_qty"))
+            if fq <= 0:
+                continue
+            px = _dec(o.get("avg_price") or o.get("price"))
+            notional = fq * px
+            total_fills += 1
+            total_vol += notional
+            m_part = _maker_part(o, notional)
+            t_part = max(notional - m_part, Decimal(0))
+            maker_vol += m_part
+            taker_vol += t_part
+            liq = (o.get("liquidity") or "").lower()
+            if liq == "maker" or (not liq and m_part > 0 and t_part == 0):
+                maker_fills += 1
+            elif liq == "mixed" or (m_part > 0 and t_part > 0):
+                mixed_fills += 1
+            else:
+                taker_fills += 1
+
+        spreads: list[Decimal] = []
+        cycle_requotes = 0
+        for c in cycle_rows:
+            try:
+                cycle_requotes += max(0, int(c.get("requote_count") or 0))
+            except (TypeError, ValueError):
+                pass
+            sp_raw = c.get("spread_bps")
+            if sp_raw is not None and str(sp_raw).strip() != "":
+                try:
+                    spreads.append(Decimal(str(sp_raw)))
+                    continue
+                except Exception:  # noqa: BLE001
+                    pass
+            bp = _dec(c.get("buy_price"))
+            sp = _dec(c.get("sell_price"))
+            if bp > 0 and sp > 0:
+                spreads.append(((sp - bp) / bp) * Decimal("10000"))
+
+        total_requotes = max(order_requotes, cycle_requotes)
+        maker_fill_rate_pct = (Decimal(maker_fills) / Decimal(total_fills) * Decimal(100)) if total_fills > 0 else None
+        maker_volume_pct = (maker_vol / total_vol * Decimal(100)) if total_vol > 0 else None
+        avg_spread_bps = (sum(spreads, Decimal(0)) / Decimal(len(spreads))) if spreads else None
+        requote_ratio = (Decimal(total_requotes) / Decimal(total_fills)) if total_fills > 0 else None
+
+        est_points_actual = maker_vol * Decimal(3) + taker_vol * Decimal(1)
+        est_points_taker = total_vol * Decimal(1)
+        est_points_gain = est_points_actual - est_points_taker
+        eff_mult = (est_points_actual / total_vol) if total_vol > 0 else None
+
+        return {
+            "mode": mode,
+            "timeframe": tf_norm,
+            "total_fills": total_fills,
+            "maker_fills": maker_fills,
+            "taker_fills": taker_fills,
+            "mixed_fills": mixed_fills,
+            "maker_fill_rate_pct": maker_fill_rate_pct,
+            "maker_volume_pct": maker_volume_pct,
+            "total_volume_usd": total_vol,
+            "maker_volume_usd": maker_vol,
+            "taker_volume_usd": taker_vol,
+            "completed_cycles": len(spreads),
+            "avg_spread_captured_bps": avg_spread_bps,
+            "total_requotes": total_requotes,
+            "requote_to_fill_ratio": requote_ratio,
+            "est_points_actual": est_points_actual,
+            "est_points_taker_only": est_points_taker,
+            "est_points_gain": est_points_gain,
+            "effective_multiplier": eff_mult,
+        }
+
+    def _export_rows_locked(self, user_id: str | None = None, scope: str = "live",
+                            now: float | None = None) -> list[dict]:
+        sc = (scope or "live").strip().lower()
+        q = "SELECT * FROM orders WHERE CAST(filled_qty AS REAL) > 0"
+        args: list = []
+        if user_id is not None:
+            q += " AND user_id=?"
+            args.append(str(user_id))
+        if sc == "live":
+            q += " AND mode='live'"
+        elif sc in ("30d", "month", "last30"):
+            now_ts = float(now if now is not None else time.time())
+            q += " AND COALESCE(updated_at, created_at) >= ?"
+            args.append(now_ts - 30 * 86400.0)
+        q += " ORDER BY COALESCE(updated_at, created_at) ASC, created_at ASC"
+        return [dict(r) for r in self.conn.execute(q, args).fetchall()]
+
+    def export_trade_counts(self, user_id: str | None = None, now: float | None = None) -> dict[str, int]:
+        with self._lock:
+            return {
+                "live": len(self._export_rows_locked(user_id=user_id, scope="live", now=now)),
+                "all": len(self._export_rows_locked(user_id=user_id, scope="all", now=now)),
+                "30d": len(self._export_rows_locked(user_id=user_id, scope="30d", now=now)),
+            }
+
+    def export_trades_csv(self, user_id: str | None = None, scope: str = "live",
+                          now: float | None = None) -> tuple[bytes, int, str]:
+        """Generate a UTF-8 CSV of filled trades. Returns (csv_bytes, row_count, filename)."""
+        now_ts = float(now if now is not None else time.time())
+        day_tag = datetime.fromtimestamp(now_ts, tz=timezone.utc).strftime("%Y%m%d")
+        filename = f"truemarket-trades-{day_tag}.csv"
+        with self._lock:
+            rows = self._export_rows_locked(user_id=user_id, scope=scope, now=now_ts)
+        buf = io.StringIO()
+        writer = csv.writer(buf, lineterminator="\n")
+        writer.writerow([
+            "timestamp_utc", "mode", "pair", "side", "order_type", "role_maker_taker",
+            "price", "filled_qty", "notional_usd", "fee_usd", "realized_pnl_usd", "order_id",
+        ])
+        for o in rows:
+            ts_val = o.get("updated_at") or o.get("created_at") or 0
+            try:
+                ts_iso = datetime.fromtimestamp(float(ts_val), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            except Exception:  # noqa: BLE001
+                ts_iso = ""
+            fq = _dec(o.get("filled_qty"))
+            px = _dec(o.get("avg_price") or o.get("price"))
+            notional = (fq * px).quantize(Decimal("0.0001")) if fq > 0 and px > 0 else Decimal(0)
+            fee = _dec(o.get("fee"))
+            pnl_raw = o.get("realized_pnl")
+            pnl_s = str(pnl_raw) if pnl_raw is not None and str(pnl_raw).strip() != "" else ""
+            role = (o.get("liquidity") or "").lower() or "unknown"
+            writer.writerow([
+                ts_iso,
+                str(o.get("mode") or ""),
+                str(o.get("symbol") or ""),
+                str(o.get("side") or ""),
+                str(o.get("type") or ""),
+                role,
+                str(o.get("avg_price") or o.get("price") or ""),
+                str(o.get("filled_qty") or ""),
+                format(notional.normalize(), "f"),
+                format(fee.normalize(), "f"),
+                pnl_s,
+                str(o.get("id") or ""),
+            ])
+        return buf.getvalue().encode("utf-8"), len(rows), filename
+
+
 class UserStore:
     """Strictly isolated per-user view over a shared Store."""
 
@@ -1255,3 +1454,12 @@ class UserStore:
 
     def list_cycles(self, mode: str, limit: int = 10) -> list[dict]:
         return self._store.list_cycles(mode, limit=limit, user_id=self.user_id)
+
+    def execution_telemetry(self, mode: str = "live", timeframe: str = "all", now: float | None = None) -> dict:
+        return self._store.execution_telemetry(mode=mode, timeframe=timeframe, user_id=self.user_id, now=now)
+
+    def export_trade_counts(self, now: float | None = None) -> dict[str, int]:
+        return self._store.export_trade_counts(user_id=self.user_id, now=now)
+
+    def export_trades_csv(self, scope: str = "live", now: float | None = None) -> tuple[bytes, int, str]:
+        return self._store.export_trades_csv(user_id=self.user_id, scope=scope, now=now)

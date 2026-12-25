@@ -187,3 +187,101 @@ def maker_price(side: str, bid: Decimal | None, ask: Decimal | None, ref: Decima
         tick = bucket_for(px).tick
         px = round_price(px + tick * int(spread_ticks), "sell")
     return px
+
+
+def compute_inventory_skew(
+    base_value_usd: Decimal,
+    quote_value_usd: Decimal,
+    threshold: Decimal = D("0.15"),
+    max_extra_ticks: int = 3,
+) -> dict:
+    """Compute inventory-aware maker quote skew from base vs quote USD values.
+
+    - Target inventory ratio is 50/50 (base_ratio = 0.50, imbalance = 0.00).
+    - Heavy base (imbalance >= threshold): back off bid (buy_extra_ticks = 1..max_extra_ticks)
+      and tighten ask to best ask (sell_tighten=True, still strictly passive).
+    - Heavy quote (imbalance <= -threshold): back off ask (sell_extra_ticks = 1..max_extra_ticks)
+      and tighten bid to best bid (buy_tighten=True, still strictly passive).
+    - Within +/- threshold: neutral (0 extra ticks, no tightening).
+    """
+    bv = max(D(base_value_usd), D(0))
+    qv = max(D(quote_value_usd), D(0))
+    total = bv + qv
+    thr = max(D("0.01"), min(D(threshold), D("0.49")))
+    max_t = max(1, int(max_extra_ticks))
+    if total <= 0:
+        return {
+            "base_ratio": D("0.5"),
+            "imbalance": D("0"),
+            "bias": "neutral",
+            "buy_extra_ticks": 0,
+            "sell_extra_ticks": 0,
+            "buy_tighten": False,
+            "sell_tighten": False,
+        }
+    base_ratio = bv / total
+    imbalance = base_ratio - D("0.5")
+    if abs(imbalance) < thr:
+        return {
+            "base_ratio": base_ratio,
+            "imbalance": imbalance,
+            "bias": "neutral",
+            "buy_extra_ticks": 0,
+            "sell_extra_ticks": 0,
+            "buy_tighten": False,
+            "sell_tighten": False,
+        }
+    span = D("0.5") - thr
+    excess = abs(imbalance) - thr
+    frac = min(D(1), excess / span) if span > 0 else D(1)
+    ticks = max(1, min(max_t, int((frac * D(max_t)).to_integral_value(rounding=ROUND_CEILING))))
+    if imbalance > 0:
+        return {
+            "base_ratio": base_ratio,
+            "imbalance": imbalance,
+            "bias": "heavy_base",
+            "buy_extra_ticks": ticks,
+            "sell_extra_ticks": 0,
+            "buy_tighten": False,
+            "sell_tighten": True,
+        }
+    return {
+        "base_ratio": base_ratio,
+        "imbalance": imbalance,
+        "bias": "heavy_quote",
+        "buy_extra_ticks": 0,
+        "sell_extra_ticks": ticks,
+        "buy_tighten": True,
+        "sell_tighten": False,
+    }
+
+
+def skewed_maker_price(
+    side: str,
+    bid: Decimal | None,
+    ask: Decimal | None,
+    ref: Decimal,
+    base_spread_ticks: int = 0,
+    skew: dict | None = None,
+) -> Decimal:
+    """Compute a strictly passive maker price adjusted by inventory skew.
+
+    Never crosses the opposite side of the book (buy < ask, sell > bid).
+    """
+    side_l = side.lower()
+    if side_l not in ("buy", "sell"):
+        raise RuleError(f"side must be buy or sell, got {side!r}")
+    eff_ticks = max(0, int(base_spread_ticks))
+    if skew:
+        bias = skew.get("bias")
+        if side_l == "buy":
+            if bias == "heavy_base":
+                eff_ticks = eff_ticks + max(0, int(skew.get("buy_extra_ticks") or 0))
+            elif bias == "heavy_quote" and skew.get("buy_tighten"):
+                eff_ticks = 0
+        else:
+            if bias == "heavy_quote":
+                eff_ticks = eff_ticks + max(0, int(skew.get("sell_extra_ticks") or 0))
+            elif bias == "heavy_base" and skew.get("sell_tighten"):
+                eff_ticks = 0
+    return maker_price(side_l, bid, ask, ref, spread_ticks=eff_ticks)

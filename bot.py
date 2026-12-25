@@ -215,6 +215,8 @@ def main_menu(engine: Engine | None = None, owner: bool = True, admin: bool | No
          InlineKeyboardButton("🏆 Leaderboard", callback_data="lb:volume:all")],
         [InlineKeyboardButton("🔔 Alerts", callback_data="alerts:view"),
          InlineKeyboardButton("🎛 Presets", callback_data="preset:menu")],
+        [InlineKeyboardButton("🎯 Execution", callback_data="exec:all"),
+         InlineKeyboardButton("📄 Export CSV", callback_data="export:menu")],
         [InlineKeyboardButton("🤖 Auto Trade", callback_data="auto"),
          InlineKeyboardButton("🛑 Stop Auto", callback_data="autostop")],
         [InlineKeyboardButton("🤖 Auto status", callback_data="autostatus"),
@@ -236,8 +238,25 @@ def positions_keyboard(held_symbols: list[str]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-def markets_keyboard(symbols: list[str]) -> InlineKeyboardMarkup:
-    rows = []
+def markets_keyboard(symbols: list[str], which: str = "all", sort_by: str = "maker") -> InlineKeyboardMarkup:
+    w = "10x" if which == "10x" else "all"
+    sb = sort_by if sort_by in ("maker", "spread", "depth") else "maker"
+    rows = [
+        [
+            InlineKeyboardButton(f"⚡ Best 3×{' ✓' if sb == 'maker' else ''}", callback_data=f"m:{w}:maker"),
+            InlineKeyboardButton(f"🎯 Spread{' ✓' if sb == 'spread' else ''}", callback_data=f"m:{w}:spread"),
+            InlineKeyboardButton(f"💧 Depth{' ✓' if sb == 'depth' else ''}", callback_data=f"m:{w}:depth"),
+        ],
+        [
+            InlineKeyboardButton(f"All{' ✓' if w == 'all' else ''}", callback_data=f"m:all:{sb}"),
+            InlineKeyboardButton(f"10× only{' ✓' if w == '10x' else ''}", callback_data=f"m:10x:{sb}"),
+            InlineKeyboardButton("🔄 Refresh", callback_data=f"m:{w}:{sb}"),
+        ],
+        [
+            InlineKeyboardButton("🤖 Auto Trade", callback_data="auto"),
+            InlineKeyboardButton("🔄 Auto-Rotate", callback_data="arot:menu"),
+        ],
+    ]
     row = []
     for s in symbols:
         label = f"{s} 10×" if s in LOW_LIQ_SYMBOLS else s
@@ -247,9 +266,7 @@ def markets_keyboard(symbols: list[str]) -> InlineKeyboardMarkup:
             row = []
     if row:
         rows.append(row)
-    rows.append([InlineKeyboardButton("All", callback_data="m:all"),
-                 InlineKeyboardButton("10× only", callback_data="m:10x"),
-                 InlineKeyboardButton("🏠 Menu", callback_data="menu")])
+    rows.append([InlineKeyboardButton("🏠 Menu", callback_data="menu")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -296,6 +313,7 @@ def auto_market_keyboard(engine: Engine) -> InlineKeyboardMarkup:
         preset_buttons_row(engine),
         [InlineKeyboardButton("🔄 Auto-Rotate (Top 3 Active Pairs)", callback_data="arot:menu")],
         [InlineKeyboardButton(f"Execution: {strategy_label(strat)} (switch)", callback_data="amode:toggle")],
+        [InlineKeyboardButton(f"⚖️ Maker Skew: {'ON' if engine.inventory_skew_enabled() else 'OFF'} (toggle)", callback_data="askew:toggle")],
     ]
     row = []
     for sym in AUTO_MARKETS:
@@ -390,8 +408,9 @@ def auto_menu_text(engine: Engine) -> str:
         flow = "limit <b>buy at the live ask</b> → hold for the delay → limit <b>sell at the live bid</b>"
     active_p = engine.active_preset()
     p_line = f" · Preset: <b>{STRATEGY_PRESETS[active_p]['label']}</b>" if active_p else ""
+    skew_tag = "ON (auto-rebalance)" if engine.inventory_skew_enabled() else "OFF"
     text = (f"<b>🤖 Auto Trade</b> · {mode_tag(engine)}{p_line}\n"
-            f"Execution: <b>{strategy_label(strat)}</b>\n\n"
+            f"Execution: <b>{strategy_label(strat)}</b> · Maker Skew: <b>{skew_tag}</b>\n\n"
             f"The bot trades by itself: {flow} → repeat until you tap 🛑 Stop Auto.\n\n"
             "<b>Step 1/3:</b> tap a <b>Preset</b> (Safe / Balanced / Fast), start <b>🔄 Auto-Rotate</b> across the top active Arena pairs, "
             "or pick a single market below 👇")
@@ -468,23 +487,46 @@ HELP = """<b>True Markets Arena trading bot</b>
 
 
 # ---------------- views ----------------
-async def markets_text(engine: Engine, which: str) -> tuple[str, list[str]]:
-    assets = await engine.client.arena_assets()
-    syms = [s for s in ARENA_SYMBOLS if which != "10x" or s in LOW_LIQ_SYMBOLS]
-    prices = await asyncio.gather(*(engine.client.price(s) for s in syms), return_exceptions=True)
-    lines = [f"<b>Orderbook Arena books</b> · {mode_tag(engine)}", "<pre>SYM     PRICE      24h    STATUS"]
-    for s, p in zip(syms, prices):
-        a = assets.get(s)
-        status = "n/a" if not a else ("ok" if a.get("tradeable") else "NOT TRADEABLE")
-        if isinstance(p, Exception):
-            price_s, chg_s = "?", ""
-        else:
-            price_s = f"{p['last']:.2f}"
-            chg_s = f"{p['change_24h_pct']:+.1f}%" if p.get("change_24h_pct") is not None else ""
-        badge = " 10x" if s in LOW_LIQ_SYMBOLS else ""
-        lines.append(f"{s:<7} {price_s:>8} {chg_s:>7}  {status}{badge}")
+def _fmt_depth_usd(d: Decimal | None) -> str:
+    if d is None or d <= 0:
+        return "-"
+    v = float(d)
+    if v >= 1_000_000:
+        return f"$" + f"{v / 1_000_000:.1f}M"
+    if v >= 1_000:
+        return f"$" + f"{v / 1_000:.1f}K"
+    return f"$" + f"{v:.0f}"
+
+
+async def markets_text(engine: Engine, which: str = "all", sort_by: str = "maker") -> tuple[str, list[str]]:
+    w = "10x" if which == "10x" else "all"
+    sb = sort_by if sort_by in ("maker", "spread", "depth") else "maker"
+    rows = await engine.scan_arena_markets(which=w, sort_by=sb)
+    syms = [r["symbol"] for r in rows]
+    sort_labels = {"maker": "Best for 3× Maker", "spread": "Tightest Spread", "depth": "Top Depth"}
+    scope_label = "10× Books" if w == "10x" else "All 20 Arena Pairs"
+    lines = [
+        f"<b>📊 Live Market &amp; Spread Scanner</b> · {mode_tag(engine)}",
+        f"Filter: <b>{scope_label}</b> · Sort: <b>{sort_labels[sb]}</b>",
+        "<pre>SYM     BID      ASK     SPRD   DEPTH",
+    ]
+    top_picks: list[str] = []
+    for r in rows:
+        sym = r["symbol"]
+        bid_s = f"{r['bid']:.2f}" if r["bid"] is not None else (f"~{r['mid']:.2f}" if r["mid"] is not None else "-")
+        ask_s = f"{r['ask']:.2f}" if r["ask"] is not None else ("REST" if r["source"] == "rest" else "-")
+        sprd_s = f"{r['spread_bps']:.1f}bp" if r["spread_bps"] is not None else ("OFF" if not r["tradeable"] else "-")
+        dep_s = _fmt_depth_usd(r["depth_usd"])
+        mark = "⭐" if r["top_maker"] else ("10x" if r["is_10x"] else "")
+        if r["top_maker"] and r["is_10x"]:
+            mark = "⭐10x"
+        lines.append(f"{sym:<7}{bid_s:>8} {ask_s:>8} {sprd_s:>7} {dep_s:>6} {mark}".rstrip())
+        if r["top_maker"] and r["spread_bps"] is not None:
+            top_picks.append(f"<b>{esc(sym)}</b> ({r['spread_bps']:.1f}bps)")
     lines.append("</pre>")
-    lines.append("10x = low-liquidity book (10× Arena points). Tap a symbol to trade.")
+    if top_picks:
+        lines.append("⭐ <b>Best for 3× Maker now:</b> " + " · ".join(top_picks))
+    lines.append("10x = low-liquidity book (10× Arena points). Tap a pair to trade or start Auto-Rotate.")
     return "\n".join(lines), syms
 
 
@@ -770,9 +812,21 @@ async def volume_text(engine: Engine) -> str:
     return "\n".join(lines)
 
 
+def _skew_badge(skew: dict | None) -> str:
+    if not skew:
+        return "neutral"
+    bias = skew.get("bias") or "neutral"
+    if bias == "heavy_base":
+        return f"heavy base (+{skew.get('buy_extra_ticks', 0)}t bid / tight ask)"
+    if bias == "heavy_quote":
+        return f"heavy quote (tight bid / +{skew.get('sell_extra_ticks', 0)}t ask)"
+    return "neutral"
+
+
 def auto_status_text(engine: Engine) -> str:
     jobs = engine.auto_status()
-    lines = [f"<b>Auto loops</b> · {mode_tag(engine)}"]
+    skew_state = "ON" if engine.inventory_skew_enabled() else "OFF"
+    lines = [f"<b>Auto loops</b> · {mode_tag(engine)} · ⚖️ Maker Skew: <b>{skew_state}</b>"]
     if not jobs:
         lines.append("None running.")
     for j in jobs:
@@ -784,7 +838,8 @@ def auto_status_text(engine: Engine) -> str:
             lines.append(f"🔄 ROTATE ({st_tag}, top {j.get('rotate_top_n') or 3}): now <b>{esc(cur_s)}</b> [{esc(pairs_s)}] · "
                          f"{usd(j['usd'])}/trade · delay {int(j['delay'])}s · cycles {j['done']}/{mc} · {esc(j['state'])}")
         else:
-            lines.append(f"{esc(j['symbol'])} ({st_tag}): {usd(j['usd'])}/trade · delay {int(j['delay'])}s · cycles {j['done']}/{mc} · {esc(j['state'])}")
+            skew_s = f" · skew: {_skew_badge(j.get('last_skew'))}" if j.get("skew_enabled") and j.get("last_skew") else ""
+            lines.append(f"{esc(j['symbol'])} ({st_tag}): {usd(j['usd'])}/trade · delay {int(j['delay'])}s · cycles {j['done']}/{mc} · {esc(j['state'])}{skew_s}")
     if engine.kill_switch:
         lines.append("🛑 Kill switch is active (cleared by /auto start).")
     recent = engine.store.list_cycles(engine.mode, 5)
@@ -941,10 +996,20 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_markets(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard(update, context):
         return
-    which = (context.args[0].lower() if context.args else "all")
-    which = "10x" if which in ("10x", "10×", "low") else "all"
-    text, syms = await markets_text(E(context, update), which)
-    await reply(update, text, markets_keyboard(syms))
+    which = "all"
+    sort_by = "maker"
+    for arg in (context.args or []):
+        a = arg.strip().lower()
+        if a in ("10x", "10×", "low"):
+            which = "10x"
+        elif a in ("spread", "tight", "bps"):
+            sort_by = "spread"
+        elif a in ("depth", "liq", "liquidity"):
+            sort_by = "depth"
+        elif a in ("maker", "3x", "best"):
+            sort_by = "maker"
+    text, syms = await markets_text(E(context, update), which, sort_by=sort_by)
+    await reply(update, text, markets_keyboard(syms, which=which, sort_by=sort_by))
 
 
 async def cmd_buy(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2578,6 +2643,213 @@ async def cmd_preset(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await reply(update, "❌ " + esc(exc) + "\n\n" + text, kb)
 
 
+
+# ---------------- /skew (Inventory-Aware Maker Skew) ----------------
+async def skew_view(engine: Engine) -> tuple[str, InlineKeyboardMarkup]:
+    enabled = engine.inventory_skew_enabled()
+    state_s = "🟢 ON" if enabled else "⚪ OFF"
+    lines = [
+        f"<b>⚖️ Inventory-Aware Maker Skew</b> · {mode_tag(engine)}",
+        f"Status: <b>{state_s}</b>",
+        "",
+        "Automatically adjusts Maker-First bid/ask quotes based on your base vs USDC balance:",
+        "• <b>Heavy base (&gt;65%):</b> backs off the bid (+1 to +3 ticks) &amp; tightens the ask to best ask (strictly passive, never crosses).",
+        "• <b>Heavy USDC (&gt;65%):</b> tightens the bid to best bid &amp; backs off the ask (+1 to +3 ticks).",
+        "• <b>Balanced (35%–65%):</b> neutral quoting at standard maker ticks.",
+    ]
+    jobs = engine.auto_status()
+    if jobs:
+        lines.append("")
+        lines.append("<b>Active loop inventory:</b>")
+        for j in jobs:
+            sym = j.get("current_symbol") or j["symbol"]
+            if sym == ROTATE_SYMBOL:
+                continue
+            try:
+                sk = await engine.inventory_skew_for(sym)
+                pct = sk["base_ratio"] * D(100)
+                lines.append(f"• <b>{esc(sym)}</b>: {pct:.0f}% base · {_skew_badge(sk)}")
+            except Exception:  # noqa: BLE001
+                pass
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            "⚪ Turn Maker Skew OFF" if enabled else "🟢 Turn Maker Skew ON",
+            callback_data="skew:toggle",
+        )],
+        [InlineKeyboardButton("🤖 Auto Trade", callback_data="auto"),
+         InlineKeyboardButton("🏠 Menu", callback_data="menu")],
+    ])
+    return "\n".join(lines), kb
+
+
+async def cmd_skew(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await guard(update, context):
+        return
+    engine = E(context, update)
+    args = [a.strip().lower() for a in (context.args or [])]
+    if args:
+        if args[0] in ("on", "enable", "true", "1"):
+            engine.set_inventory_skew(True)
+        elif args[0] in ("off", "disable", "false", "0"):
+            engine.set_inventory_skew(False)
+        elif args[0] == "toggle":
+            engine.set_inventory_skew(not engine.inventory_skew_enabled())
+    text, kb = await skew_view(engine)
+    await reply(update, text, kb)
+
+
+async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await guard(update, context):
+        return
+    engine = E(context, update)
+    await reply(update, auto_status_text(engine), auto_running_keyboard(engine))
+
+
+# ---------------- /execution (Execution Quality Telemetry) ----------------
+def execution_keyboard(tf: str) -> InlineKeyboardMarkup:
+    cur = tf if tf in ("today", "7d", "all") else "all"
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(f"Today{' ✓' if cur == 'today' else ''}", callback_data="exec:today"),
+            InlineKeyboardButton(f"7D{' ✓' if cur == '7d' else ''}", callback_data="exec:7d"),
+            InlineKeyboardButton(f"All-Time{' ✓' if cur == 'all' else ''}", callback_data="exec:all"),
+        ],
+        [
+            InlineKeyboardButton("🔄 Refresh", callback_data=f"exec:{cur}"),
+            InlineKeyboardButton("📄 Export CSV", callback_data="export:live"),
+        ],
+        [InlineKeyboardButton("🏠 Menu", callback_data="menu")],
+    ])
+
+
+async def execution_view(engine: Engine, timeframe: str = "all") -> tuple[str, InlineKeyboardMarkup]:
+    tf = (timeframe or "all").strip().lower()
+    if tf in ("day", "daily", "24h", "1d"):
+        tf = "today"
+    elif tf in ("week", "weekly", "7days"):
+        tf = "7d"
+    elif tf not in ("today", "7d", "all"):
+        tf = "all"
+
+    if not engine.is_dry and engine.client.has_key:
+        try:
+            await engine.sync_live_fills(max_age=20)
+        except Exception:  # noqa: BLE001
+            pass
+
+    t = engine.store.execution_telemetry(mode="live", timeframe=tf)
+    tf_label = {"today": "Today (UTC)", "7d": "Last 7 Days", "all": "All-Time"}[tf]
+    lines = [
+        f"<b>🎯 Execution Quality Telemetry</b> · <b>{tf_label}</b>",
+        f"Scope: <b>LIVE trades</b> · Current mode: {mode_tag(engine)}",
+        "",
+    ]
+
+    if t["total_fills"] == 0:
+        lines.append("No live fills recorded for this timeframe yet.")
+        dry_t = engine.store.execution_telemetry(mode="dry", timeframe=tf)
+        if dry_t["total_fills"] > 0:
+            dr_rate = f"{dry_t['maker_fill_rate_pct']:.1f}%" if dry_t["maker_fill_rate_pct"] is not None else "n/a"
+            dr_sp = f"{dry_t['avg_spread_captured_bps']:+.2f} bps" if dry_t["avg_spread_captured_bps"] is not None else "n/a"
+            lines.append(
+                f"<i>🧪 Dry-run preview ({dry_t['total_fills']} fills): "
+                f"Maker fill rate {dr_rate} · Avg spread {dr_sp} · Vol {usd(dry_t['total_volume_usd'])}</i>"
+            )
+        lines.append("")
+        lines.append("Switch to Live Mode and run Maker-First quoting to build live execution telemetry.")
+    else:
+        m_rate = f"{t['maker_fill_rate_pct']:.1f}%" if t["maker_fill_rate_pct"] is not None else "n/a"
+        m_vol_pct = f"{t['maker_volume_pct']:.1f}%" if t["maker_volume_pct"] is not None else "n/a"
+        sp_s = f"{t['avg_spread_captured_bps']:+.2f} bps ({t['completed_cycles']} cycles)" if t["avg_spread_captured_bps"] is not None else "n/a (no completed cycles)"
+        rq_s = f"{t['requote_to_fill_ratio']:.2f}× ({t['total_requotes']} requotes / {t['total_fills']} fills)" if t["requote_to_fill_ratio"] is not None else "n/a"
+        mult_s = f"{t['effective_multiplier']:.2f}×" if t["effective_multiplier"] is not None else "1.00×"
+
+        lines.extend([
+            f"• <b>Maker Fill Rate:</b> {m_rate} ({t['maker_fills']}/{t['total_fills']} fills · {m_vol_pct} of volume)",
+            f"• <b>Avg Spread Captured:</b> {sp_s}",
+            f"• <b>Requote-to-Fill Ratio:</b> {rq_s}",
+            f"• <b>Live Volume:</b> {usd(t['total_volume_usd'])} (Maker {usd(t['maker_volume_usd'])} · Taker {usd(t['taker_volume_usd'])})",
+            "",
+            "<b>⚡ Est. 3× Arena Points Impact:</b>",
+            f"• Maker (3×) + Taker (1×): <b>{t['est_points_actual']:,.1f} pts</b> ({mult_s} effective)",
+            f"• If all Taker (1×): {t['est_points_taker_only']:,.1f} pts",
+            f"• Maker advantage: <b>+{t['est_points_gain']:,.1f} extra pts</b>",
+        ])
+
+    return "\n".join(lines), execution_keyboard(tf)
+
+
+async def cmd_execution(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await guard(update, context):
+        return
+    engine = E(context, update)
+    tf = context.args[0].lower() if context.args else "all"
+    text, kb = await execution_view(engine, tf)
+    await reply(update, text, kb)
+
+
+# ---------------- /export (One-Tap CSV Trade Export) ----------------
+def export_view(engine: Engine) -> tuple[str, InlineKeyboardMarkup]:
+    counts = engine.store.export_trade_counts()
+    text = (
+        f"<b>📄 CSV Trade Export</b> · {mode_tag(engine)}\n\n"
+        "Download your filled trade history as a UTF-8 CSV file (timestamps, pair, side, "
+        "maker/taker role, price, qty, notional, fee, realized PnL, and order ID).\n\n"
+        f"• Live Trades: <b>{counts['live']}</b>\n"
+        f"• All Trades (Live + Dry-Run): <b>{counts['all']}</b>\n"
+        f"• Last 30 Days: <b>{counts['30d']}</b>\n\n"
+        "Tap a filter below to download 👇"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"📄 Live Trades ({counts['live']})", callback_data="export:live")],
+        [InlineKeyboardButton(f"📄 All Trades ({counts['all']})", callback_data="export:all"),
+         InlineKeyboardButton(f"📄 Last 30 Days ({counts['30d']})", callback_data="export:30d")],
+        [InlineKeyboardButton("🎯 Execution Telemetry", callback_data="exec:all"),
+         InlineKeyboardButton("🏠 Menu", callback_data="menu")],
+    ])
+    return text, kb
+
+
+async def send_export_csv(update: Update, engine: Engine, scope: str = "live") -> None:
+    sc = (scope or "live").strip().lower()
+    if sc not in ("live", "all", "30d"):
+        sc = "live"
+    if sc in ("live", "all", "30d") and not engine.is_dry and engine.client.has_key:
+        try:
+            await engine.sync_live_fills(max_age=20)
+        except Exception:  # noqa: BLE001
+            pass
+    csv_bytes, count, filename = engine.store.export_trades_csv(scope=sc)
+    labels = {"live": "Live Trades", "all": "All Trades", "30d": "Last 30 Days"}
+    if count == 0:
+        _, kb = export_view(engine)
+        await reply(
+            update,
+            f"<b>📄 CSV Trade Export</b>\n\nNo filled trades found for <b>{labels[sc]}</b> yet. "
+            "Place a trade or run Auto Trade first, then export anytime.",
+            kb,
+        )
+        return
+    bio = io.BytesIO(csv_bytes)
+    bio.name = filename
+    msg = update.callback_query.message if update.callback_query else update.effective_message
+    caption = f"📄 True Market Bot — {labels[sc]} ({count} fills)"
+    await msg.reply_document(document=bio, filename=filename, caption=caption)
+
+
+async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await guard(update, context):
+        return
+    engine = E(context, update)
+    args = [a.strip().lower() for a in (context.args or [])]
+    if args:
+        sc = "30d" if args[0] in ("30d", "month", "last30") else ("all" if args[0] == "all" else "live")
+        await send_export_csv(update, engine, scope=sc)
+        return
+    text, kb = export_view(engine)
+    await reply(update, text, kb)
+
+
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     data0 = q.data or ""
@@ -2623,8 +2895,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif data == "disconnect":
             await disconnect_user(update, context)
         elif data.startswith("m:"):
-            text, syms = await markets_text(engine, data[2:])
-            await reply(update, text, markets_keyboard(syms))
+            parts = data.split(":")
+            which = parts[1] if len(parts) > 1 else "all"
+            sort_by = parts[2] if len(parts) > 2 else "maker"
+            text, syms = await markets_text(engine, which, sort_by=sort_by)
+            await reply(update, text, markets_keyboard(syms, which=which, sort_by=sort_by))
         elif data.startswith("s:"):
             sym = data[2:]
             await reply(update, await symbol_text(engine, sym), symbol_keyboard(sym, engine))
@@ -2733,6 +3008,25 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             next_strat = "taker" if engine.auto_strategy() == "maker" else "maker"
             engine.set_auto_strategy(next_strat)
             await reply(update, auto_menu_text(engine), auto_market_keyboard(engine))
+        elif data == "askew:toggle":
+            engine.set_inventory_skew(not engine.inventory_skew_enabled())
+            await reply(update, auto_menu_text(engine), auto_market_keyboard(engine))
+        elif data.startswith("skew:"):
+            if data == "skew:toggle":
+                engine.set_inventory_skew(not engine.inventory_skew_enabled())
+            text, kb = await skew_view(engine)
+            await reply(update, text, kb)
+        elif data.startswith("exec:"):
+            tf = data.split(":", 1)[1] if ":" in data else "all"
+            text, kb = await execution_view(engine, tf)
+            await reply(update, text, kb)
+        elif data.startswith("export:"):
+            act = data.split(":", 1)[1] if ":" in data else "menu"
+            if act == "menu":
+                text, kb = export_view(engine)
+                await reply(update, text, kb)
+            else:
+                await send_export_csv(update, engine, scope=act)
         elif data.startswith("amode:confirm:"):
             _, _, sym, amt, delay = data.split(":")
             next_strat = "taker" if engine.auto_strategy() == "maker" else "maker"
@@ -2903,6 +3197,10 @@ COMMANDS = {
     "alerts": cmd_alerts,
     "preset": cmd_preset,
     "presets": cmd_preset,
+    "skew": cmd_skew,
+    "execution": cmd_execution,
+    "export": cmd_export,
+    "status": cmd_status,
 }
 
 
@@ -3067,6 +3365,10 @@ def build_app(token: str, engine: Engine, store: Store) -> Application:
                 BotCommand("leaderboard", "🏆 Public leaderboard: Top Traders & Top Referrers"),
                 BotCommand("alerts", "🔔 Daily recap & instant loop alerts"),
                 BotCommand("preset", "🎛 One-tap strategy presets: Safe / Balanced / Fast"),
+                BotCommand("skew", "⚖️ Inventory-Aware Maker Skew: auto-rebalance quotes"),
+                BotCommand("execution", "🎯 Execution quality telemetry: maker rate, spread, requotes"),
+                BotCommand("export", "📄 Export filled trade history as a CSV file"),
+                BotCommand("status", "🤖 Active auto loops & Maker Skew status"),
             ])
         except Exception as exc:  # noqa: BLE001
             log.warning("set_my_commands failed: %s", type(exc).__name__)
