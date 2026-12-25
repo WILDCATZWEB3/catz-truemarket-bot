@@ -2152,6 +2152,344 @@ async def test_migrated_user_order_sync() -> None:
           store_s.adopt_history_from_same_key("123")["from"] == [])
 
 
+
+
+async def test_referral_links():
+    print("\n== 15. Per-user custom referral links, attribution, stats and admin top referrers ==")
+    import re as _re
+    from urllib.parse import parse_qs, urlparse
+    import bot
+    from store import ReferralCodeError
+
+    tmp = tempfile.mkdtemp(prefix="tmreferral-")
+    saved = {k: os.environ.get(k) for k in ("OWNER_TELEGRAM_USER_ID", "PUBLIC_MODE")}
+    os.environ["OWNER_TELEGRAM_USER_ID"] = "9001"
+    os.environ["PUBLIC_MODE"] = "true"
+    stores = []
+    try:
+        # ---- migration on a pre-referral database is safe and idempotent ----
+        legacy = os.path.join(tmp, "legacy.db")
+        con = sqlite3.connect(legacy)
+        con.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        con.execute("INSERT INTO settings VALUES('owner_id','9001')")
+        con.commit()
+        con.close()
+        s1 = Store(legacy)
+        s1.close()
+        st = Store(legacy)
+        stores.append(st)
+        tables = {r[0] for r in st.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        check("referral tables created by migration on an existing database",
+              {"referral_codes", "referrals"} <= tables and st.get_setting("owner_id") == "9001", str(tables))
+
+        # ---- auto-generated codes ----
+        c1 = st.get_or_create_referral_code(1001)
+        check("auto referral code is 8 clean alphanumeric chars", bool(_re.fullmatch(r"[A-Z2-9]{8}", c1)), c1)
+        check("auto referral code is stable across calls", st.get_or_create_referral_code("1001") == c1)
+        st.close()
+        st = Store(legacy)
+        stores.append(st)
+        check("auto referral code persists across reopen", st.get_or_create_referral_code(1001) == c1)
+        codes = {st.get_or_create_referral_code(u) for u in range(2000, 2060)}
+        check("auto referral codes are unique across 60 users", len(codes) == 60, str(len(codes)))
+
+        # ---- custom code validation ----
+        def err_of(uid, code):
+            try:
+                st.set_referral_code(uid, code)
+                return None
+            except ReferralCodeError as exc:
+                return str(exc)
+
+        check("custom code accepted", st.set_referral_code(1001, "Catz_VIP-1") == "Catz_VIP-1")
+        check("custom code stored", st.get_referral_code(1001) == "Catz_VIP-1")
+        check("too short code rejected", "3 to 24" in (err_of(1002, "ab") or ""))
+        check("too long code rejected (25 chars)", "3 to 24" in (err_of(1002, "a" * 25) or ""))
+        check("24 char code accepted", st.set_referral_code(1003, "a" * 24) == "a" * 24)
+        check("3 char code accepted", st.set_referral_code(1004, "abc") == "abc")
+        for bad in ("bad code", "emoji😀x", "dot.code", "semi;colon", "sl/ash", "ünïcode"):
+            check(f"invalid characters rejected: {bad!r}", "letters, numbers" in (err_of(1002, bad) or ""), str(err_of(1002, bad)))
+        for word in ("admin", "SUPPORT", "Bot", "start", "help", "ref", "Referral", "TrueMarket"):
+            check(f"reserved word rejected: {word}", "reserved" in (err_of(1002, word) or ""))
+        check("empty code rejected", err_of(1002, "  ") is not None)
+        st.get_or_create_referral_code(1002)
+        e = err_of(1002, "catz_vip-1")
+        check("case-insensitive duplicate rejected", e is not None and "already taken" in e, str(e))
+        check("duplicate rejection leaves the user's code unchanged", st.get_referral_code(1002) != "catz_vip-1")
+        check("own code casing update allowed", st.set_referral_code(1001, "CATZ_VIP-1") == "CATZ_VIP-1")
+        check("lookup by code is case-insensitive", st.find_referrer_by_code("catz_vip-1") == "1001")
+        check("deep link payload length stays within Telegram's 64 char limit", len("ref_" + "a" * 24) <= 64)
+
+        # ---- attribution ----
+        a_code = st.get_referral_code(1001)
+        b_code = st.get_or_create_referral_code(1005)
+        r = st.record_referral(3001, a_code.lower())
+        check("referral attributed via case-insensitive code", r["status"] == "attributed" and r["referrer_user_id"] == "1001", str(r))
+        r = st.record_referral(1001, a_code)
+        check("self-referral blocked", r["status"] == "self_referral" and st.get_referrer_of(1001) is None, str(r))
+        r = st.record_referral(3001, b_code)
+        check("second referral does not overwrite first touch",
+              r["status"] == "already_attributed" and st.get_referrer_of(3001)["referrer_user_id"] == "1001", str(r))
+        r = st.record_referral(3002, "nosuchcode")
+        check("unknown code ignored gracefully", r["status"] == "unknown_code" and st.get_referrer_of(3002) is None, str(r))
+        r = st.record_referral(3002, "")
+        check("empty code ignored gracefully", r["status"] in ("invalid", "unknown_code"), str(r))
+        check("code_used recorded", st.get_referrer_of(3001)["code_used"] == "CATZ_VIP-1")
+
+        # referred users: 3001 connected + live fills, 3003 connected only, 3004 nothing, 3005 dry fills only
+        for u in (3001, 3003, 3004, 3005):
+            if u != 3001:
+                st.record_referral(u, a_code)
+        st.save_user_key(3001, "k1", "{}", "secret")
+        st.save_user_key(3003, "k3", "{}", "secret")
+        st.for_user(3001).insert_order(id="r-1", mode="live", symbol="SPY", side="buy", type="limit",
+                                       price="100", qty="2", filled_qty="2", avg_price="100", status="complete")
+        st.for_user(3001).insert_order(id="r-2", mode="live", symbol="SPY", side="sell", type="limit",
+                                       price="101", qty="2", filled_qty="1", avg_price="101", status="canceled")
+        st.for_user(3001).insert_order(id="r-3", mode="live", symbol="SPY", side="buy", type="limit",
+                                       price="100", qty="1", filled_qty="0", status="active")
+        st.for_user(3005).insert_order(id="r-4", mode="dry", symbol="SPY", side="buy", type="limit",
+                                       price="100", qty="5", filled_qty="5", avg_price="100", status="complete")
+        st.record_user_activity(3001, "alice", "Alice")
+        s = st.get_referral_stats(1001)
+        check("referral stats invited count", s["invited_count"] == 4, str(s))
+        check("referral stats connected count", s["connected_count"] == 2, str(s))
+        check("referral stats active traders counts live fills only", s["active_traders"] == 1, str(s))
+        check("referral stats referred live volume = filled_qty * price (200 + 101)",
+              s["total_referred_volume"] == D("301"), str(s["total_referred_volume"]))
+        check("referral stats recent referrals listed newest first with profile",
+              len(s["recent_referrals"]) == 4 and any(x.get("username") == "alice" for x in s["recent_referrals"]),
+              str(s["recent_referrals"]))
+        check("referral stats recent 7d count", s["recent_count_7d"] == 4, str(s["recent_count_7d"]))
+        empty = st.get_referral_stats(1002)
+        check("referral stats for user with no referrals are zero",
+              empty["invited_count"] == 0 and empty["connected_count"] == 0 and empty["active_traders"] == 0
+              and empty["total_referred_volume"] == 0 and empty["recent_referrals"] == [], str(empty))
+
+        st.record_referral(3006, b_code)
+        st.record_referral(3007, b_code)
+        st.record_referral(3008, b_code)
+        st.record_referral(3009, b_code)
+        st.record_referral(3010, b_code)
+        top = st.get_top_referrers(limit=5)
+        check("top referrers total referred users", top["total_referred_users"] == 9, str(top))
+        check("top referrers ordered by invited count",
+              [t["user_id"] for t in top["top_referrers"]] == ["1005", "1001"]
+              and top["top_referrers"][0]["invited_count"] == 5, str(top["top_referrers"]))
+        t1 = top["top_referrers"][1]
+        check("top referrer row has code, connected count and referred volume",
+              t1["code"] == "CATZ_VIP-1" and t1["connected_count"] == 2 and t1["referred_volume"] == D("301"), str(t1))
+        check("top referrers respects limit", len(st.get_top_referrers(limit=1)["top_referrers"]) == 1)
+
+        # ---- bot handlers ----
+        class Sent:
+            items: list = []
+
+        class Msg:
+            def __init__(self, text=None):
+                self.text = text
+                self.document = None
+
+            async def reply_text(self, text, reply_markup=None, parse_mode=None):
+                Sent.items.append((text, reply_markup))
+
+            async def delete(self):
+                return None
+
+        class Chat:
+            type = "private"
+
+            def __init__(self, cid):
+                self.id = cid
+
+            async def send_message(self, text, reply_markup=None, parse_mode=None):
+                Sent.items.append((text, reply_markup))
+
+        class Q:
+            def __init__(self, data):
+                self.data = data
+
+            async def answer(self, *a, **k):
+                return None
+
+            async def edit_message_text(self, text, reply_markup=None, parse_mode=None):
+                Sent.items.append((text, reply_markup))
+
+        class Upd:
+            def __init__(self, uid, data=None, text=None):
+                self.callback_query = Q(data) if data else None
+                self.effective_message = Msg(text)
+                self.effective_user = type("Usr", (), {"id": uid, "username": None, "first_name": None})()
+                self.effective_chat = Chat(uid)
+
+        def ctx_for(app, args=None, user_data=None, username="truemarketorderbot"):
+            return type("Ctx", (), {"args": args or [], "application": app,
+                                    "user_data": {} if user_data is None else user_data,
+                                    "bot": type("B", (), {"username": username})()})()
+
+        def buttons(kb):
+            return [b for row in kb.inline_keyboard for b in row] if kb is not None else []
+
+        def cbs(kb):
+            return [b.callback_data for b in buttons(kb) if b.callback_data]
+
+        st2 = Store(os.path.join(tmp, "bot.db"))
+        stores.append(st2)
+        eng = Engine(TrueMarketsClient(None), st2.for_user(9001), dry_run_default=True)
+        app = bot.build_app("123456:REFERRAL-TEST", eng, st2)
+        check("/referral command registered", "referral" in bot.COMMANDS)
+        check("🔗 Referral button in main menu for users and admin",
+              "referral:refresh" in cbs(bot.main_menu(owner=False)) and "referral:refresh" in cbs(bot.main_menu(owner=True)))
+
+        Sent.items = []
+        await bot.cmd_referral(Upd(5001), ctx_for(app))
+        text, kb = Sent.items[-1]
+        code5 = st2.get_referral_code(5001)
+        link = f"https://t.me/truemarketorderbot?start=ref_{code5}"
+        check("/referral shows personal link and code", code5 and link in text and f"<code>{code5}</code>" in text, text)
+        check("/referral shows stats labels",
+              all(w in text for w in ("Invited", "Connected keys", "Active traders", "Referred volume")), text)
+        check("/referral explains how to customize", "/referral set" in text)
+        urls = [b.url for b in buttons(kb) if b.url]
+        check("/referral has Share, Customize, Refresh and Back buttons",
+              len(urls) == 1 and {"referral:customize", "referral:refresh", "menu"} <= set(cbs(kb)), str(cbs(kb)))
+        q = parse_qs(urlparse(urls[0]).query) if urls else {}
+        check("share link uses t.me/share/url with the referral link",
+              urls and urls[0].startswith("https://t.me/share/url?") and q.get("url") == [link] and q.get("text"), str(urls))
+
+        Sent.items = []
+        await bot.cmd_referral(Upd(5001), ctx_for(app, username="OtherBotName"))
+        check("/referral link uses the live bot username dynamically",
+              "https://t.me/OtherBotName?start=ref_" in Sent.items[-1][0], Sent.items[-1][0])
+        Sent.items = []
+        await bot.cmd_referral(Upd(5001), ctx_for(app, username=None))
+        check("/referral link falls back to truemarketorderbot", link in Sent.items[-1][0])
+
+        Sent.items = []
+        await bot.cmd_referral(Upd(5001), ctx_for(app, ["set", "AlphaTeam"]))
+        text, kb = Sent.items[-1]
+        check("/referral set updates custom code and shows new link",
+              "✅" in text and "https://t.me/truemarketorderbot?start=ref_AlphaTeam" in text
+              and st2.get_referral_code(5001) == "AlphaTeam", text)
+        for bad, word in (("ab", "3 to 24"), ("no spaces!", "letters"), ("admin", "reserved")):
+            Sent.items = []
+            await bot.cmd_referral(Upd(5002), ctx_for(app, ["set", bad]))
+            check(f"/referral set {bad!r} replies with clear error", "❌" in Sent.items[-1][0] and word in Sent.items[-1][0],
+                  Sent.items[-1][0])
+        Sent.items = []
+        await bot.cmd_referral(Upd(5002), ctx_for(app, ["set", "alphateam"]))
+        check("/referral set taken code replies 'already taken'", "already taken" in Sent.items[-1][0], Sent.items[-1][0])
+        Sent.items = []
+        await bot.cmd_referral(Upd(5001), ctx_for(app, ["set", "ALPHATEAM"]))
+        check("/referral set own code with new casing succeeds", st2.get_referral_code(5001) == "ALPHATEAM",
+              Sent.items[-1][0])
+        ud = {}
+        Sent.items = []
+        await bot.cmd_referral(Upd(5002), ctx_for(app, ["set"], ud))
+        check("/referral set without code prompts for one", "Customize" in Sent.items[-1][0] and ud.get("awaiting_referral_code"))
+        Sent.items = []
+        await bot.cmd_referral(Upd(5002), ctx_for(app, ["bogus"], ud))
+        check("/referral with unknown subcommand shows usage", "Usage: /referral" in Sent.items[-1][0])
+
+        Sent.items = []
+        await bot.on_callback(Upd(5001, "referral:refresh"), ctx_for(app))
+        check("menu 🔗 Referral button opens referral dashboard", "Your Referral Link" in Sent.items[-1][0])
+        ud = {}
+        Sent.items = []
+        await bot.on_callback(Upd(5002, "referral:customize"), ctx_for(app, user_data=ud))
+        check("Customize Code button prompts and waits for the new code",
+              "Customize your referral code" in Sent.items[-1][0] and ud.get("awaiting_referral_code") is True)
+        Sent.items = []
+        await bot.on_key_message(Upd(5002, text="BetaCrew"), ctx_for(app, user_data=ud))
+        check("typed custom code after Customize is applied",
+              st2.get_referral_code(5002) == "BetaCrew" and "✅" in Sent.items[-1][0]
+              and not ud.get("awaiting_referral_code"), str(Sent.items[-1][0])[:120])
+        ud = {"awaiting_referral_code": True}
+        Sent.items = []
+        await bot.on_key_message(Upd(5002, text="admin"), ctx_for(app, user_data=ud))
+        check("typed reserved code is rejected and keeps waiting",
+              "reserved" in Sent.items[-1][0] and ud.get("awaiting_referral_code") is True
+              and st2.get_referral_code(5002) == "BetaCrew", Sent.items[-1][0])
+        Sent.items = []
+        await bot.on_callback(Upd(5002, "referral:refresh"), ctx_for(app, user_data=ud))
+        check("Cancel/Refresh clears the customize wait", not ud.get("awaiting_referral_code"))
+        Sent.items = []
+        await bot.on_key_message(Upd(5002, text="ShouldNotApply"), ctx_for(app, user_data=ud))
+        check("plain text without customize wait is not treated as a code", st2.get_referral_code(5002) == "BetaCrew")
+
+        # /start deep links
+        Sent.items = []
+        await bot.cmd_start(Upd(6001), ctx_for(app, ["ref_alphateam"]))
+        rec = st2.get_referrer_of(6001)
+        check("/start ref_<code> attributes the new user (case-insensitive)",
+              rec is not None and rec["referrer_user_id"] == "5001", str(rec))
+        check("/start ref_<code> shows welcome note and normal menu",
+              "joined through a referral link" in Sent.items[-1][0] and "True Markets" in Sent.items[-1][0]
+              and "referral:refresh" in cbs(Sent.items[-1][1]), Sent.items[-1][0][-200:])
+        Sent.items = []
+        await bot.cmd_start(Upd(6001), ctx_for(app, ["ref_BetaCrew"]))
+        check("/start with another referral keeps first touch and shows no new welcome note",
+              st2.get_referrer_of(6001)["referrer_user_id"] == "5001"
+              and "joined through a referral link" not in Sent.items[-1][0])
+        Sent.items = []
+        await bot.cmd_start(Upd(5001), ctx_for(app, ["ref_ALPHATEAM"]))
+        check("/start self-referral ignored", st2.get_referrer_of(5001) is None
+              and "joined through a referral link" not in Sent.items[-1][0])
+        Sent.items = []
+        await bot.cmd_start(Upd(6002), ctx_for(app, ["ref_doesnotexist"]))
+        check("/start unknown referral code ignored, normal start shown",
+              st2.get_referrer_of(6002) is None and "True Markets" in Sent.items[-1][0]
+              and "joined through" not in Sent.items[-1][0])
+        Sent.items = []
+        await bot.cmd_start(Upd(6003), ctx_for(app))
+        check("plain /start unchanged", "True Markets" in Sent.items[-1][0] and st2.get_referrer_of(6003) is None)
+        Sent.items = []
+        await bot.cmd_start(Upd(6004), ctx_for(app, ["something"]))
+        check("/start with non-referral payload ignored", st2.get_referrer_of(6004) is None)
+
+        # stats rendering reflects referred users
+        st2.save_user_key(6001, "kk", "{}", "secret")
+        st2.for_user(6001).insert_order(id="b-1", mode="live", symbol="QQQ", side="buy", type="limit",
+                                        price="50", qty="3", filled_qty="3", avg_price="50", status="complete")
+        Sent.items = []
+        await bot.cmd_referral(Upd(5001), ctx_for(app))
+        text = Sent.items[-1][0]
+        check("/referral stats show invited, connected, active and volume",
+              "Invited: <b>1</b>" in text and "Connected keys: <b>1</b>" in text
+              and "Active traders: <b>1</b>" in text and "Referred volume: <b>$150.00</b>" in text, text)
+
+        # admin analytics
+        Sent.items = []
+        await bot.cmd_analytics(Upd(9001), ctx_for(app))
+        text = Sent.items[-1][0]
+        check("admin /analytics overview includes Referrals section with top referrers",
+              "Referrals" in text and "Referred users: <b>1</b>" in text and "ALPHATEAM" in text
+              and "1 invited" in text and "1 connected" in text and "$150.00" in text, text[-400:])
+        Sent.items = []
+        await bot.cmd_analytics(Upd(5001), ctx_for(app))
+        check("non-admin cannot see referral analytics", Sent.items[-1][0] == "⛔ Admin only.")
+        st3 = Store(os.path.join(tmp, "empty.db"))
+        stores.append(st3)
+        check("analytics referrals section handles no referrals",
+              any("No referrals yet" in x for x in bot.referrals_analytics_lines(st3)))
+
+        # command menu registration
+        import inspect
+        src = inspect.getsource(bot.build_app)
+        check("/referral registered in set_my_commands", 'BotCommand("referral"' in src)
+    finally:
+        for s_ in stores:
+            try:
+                s_.close()
+            except Exception:  # noqa: BLE001
+                pass
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 async def main() -> int:
     test_rules()
     client = TrueMarketsClient(None)
@@ -2171,6 +2509,7 @@ async def main() -> int:
     await test_volume_cap_30k_and_admin_analytics()
     await test_deposit_feature()
     await test_migrated_user_order_sync()
+    await test_referral_links()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     print(f"\n==== {passed}/{len(RESULTS)} checks passed ====")
     for n, ok, d in RESULTS:

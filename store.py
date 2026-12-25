@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -233,6 +235,54 @@ def aggregate_performance(rows: list[dict], timeframe: str = "all", now: float |
     return tot
 
 
+# ---------------- referrals ----------------
+REFERRAL_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{3,24}$")
+RESERVED_REFERRAL_CODES = {"admin", "support", "bot", "start", "help", "ref", "referral", "truemarket"}
+# Unambiguous alphabet (no 0/O/1/I/l) for auto-generated codes.
+_REFERRAL_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+
+REFERRAL_SCHEMA = """
+CREATE TABLE IF NOT EXISTS referral_codes (
+  user_id TEXT PRIMARY KEY,
+  code TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS referrals (
+  referred_user_id TEXT PRIMARY KEY,
+  referrer_user_id TEXT NOT NULL,
+  code_used TEXT NOT NULL,
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_referrals_referrer ON referrals(referrer_user_id, created_at);
+"""
+
+
+class ReferralCodeError(ValueError):
+    """Raised when a custom referral code is invalid, reserved or already taken."""
+
+
+def validate_referral_code(code) -> str:
+    """Return the cleaned custom code or raise ReferralCodeError with a user-friendly message."""
+    c = str(code or "").strip()
+    if not c:
+        raise ReferralCodeError("Please provide a code, for example: /referral set mycode")
+    if len(c) < 3 or len(c) > 24:
+        raise ReferralCodeError("Referral codes must be 3 to 24 characters long.")
+    if not REFERRAL_CODE_RE.match(c):
+        raise ReferralCodeError("Referral codes can only use letters, numbers, underscores (_) and hyphens (-).")
+    if c.lower() in RESERVED_REFERRAL_CODES:
+        raise ReferralCodeError(f'"{c}" is reserved. Please choose a different code.')
+    return c
+
+
+def _live_fill_notional(o) -> Decimal:
+    fq = _dec(o["filled_qty"])
+    if fq <= 0:
+        return Decimal(0)
+    return fq * _dec(o["avg_price"] or o["price"])
+
+
 class Store:
     def __init__(self, path: str | Path):
         self.path = str(path)
@@ -260,6 +310,7 @@ class Store:
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_activity_day ON user_daily_activity(day)")
         self._backfill_user_activity()
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_auto_loops_active ON auto_loops(active, user_id)")
+        self.conn.executescript(REFERRAL_SCHEMA)
 
     def close(self) -> None:
         with self._lock:
@@ -681,6 +732,179 @@ class Store:
                 "ORDER BY last_seen DESC LIMIT 10").fetchall()]
             out["now"] = now
             return out
+
+
+    # ---------------- referrals ----------------
+    def _referral_code_locked(self, uid: str) -> str:
+        row = self.conn.execute("SELECT code FROM referral_codes WHERE user_id=?", (uid,)).fetchone()
+        if row:
+            return str(row["code"])
+        now = time.time()
+        for _ in range(50):
+            code = "".join(secrets.choice(_REFERRAL_ALPHABET) for _ in range(8))
+            try:
+                self.conn.execute(
+                    "INSERT INTO referral_codes(user_id, code, created_at, updated_at) VALUES(?,?,?,?)",
+                    (uid, code, now, now))
+                self.conn.commit()
+                return code
+            except sqlite3.IntegrityError:
+                self.conn.rollback()
+                row = self.conn.execute("SELECT code FROM referral_codes WHERE user_id=?", (uid,)).fetchone()
+                if row:
+                    return str(row["code"])
+        raise RuntimeError("could not generate a unique referral code")
+
+    def get_or_create_referral_code(self, user_id: int | str) -> str:
+        """Return the user's referral code, creating a short random one on first use."""
+        with self._lock:
+            return self._referral_code_locked(str(user_id))
+
+    def get_referral_code(self, user_id: int | str) -> str | None:
+        with self._lock:
+            row = self.conn.execute("SELECT code FROM referral_codes WHERE user_id=?", (str(user_id),)).fetchone()
+        return str(row["code"]) if row else None
+
+    def find_referrer_by_code(self, code: str) -> str | None:
+        c = str(code or "").strip()
+        if not c:
+            return None
+        with self._lock:
+            row = self.conn.execute("SELECT user_id FROM referral_codes WHERE code=? COLLATE NOCASE", (c,)).fetchone()
+        return str(row["user_id"]) if row else None
+
+    def set_referral_code(self, user_id: int | str, custom_code: str) -> str:
+        """Set a custom referral code. Raises ReferralCodeError if invalid, reserved or taken.
+
+        A user may change the casing of their own code. Earlier attributions keep the code that
+        was used at the time (stored in referrals.code_used).
+        """
+        uid = str(user_id)
+        c = validate_referral_code(custom_code)
+        with self._lock:
+            self._referral_code_locked(uid)
+            row = self.conn.execute("SELECT user_id FROM referral_codes WHERE code=? COLLATE NOCASE", (c,)).fetchone()
+            if row and str(row["user_id"]) != uid:
+                raise ReferralCodeError(f'"{c}" is already taken. Please choose a different code.')
+            try:
+                self.conn.execute("UPDATE referral_codes SET code=?, updated_at=? WHERE user_id=?",
+                                  (c, time.time(), uid))
+                self.conn.commit()
+            except sqlite3.IntegrityError:
+                self.conn.rollback()
+                raise ReferralCodeError(f'"{c}" is already taken. Please choose a different code.') from None
+        return c
+
+    def get_referrer_of(self, user_id: int | str) -> dict | None:
+        with self._lock:
+            row = self.conn.execute("SELECT * FROM referrals WHERE referred_user_id=?", (str(user_id),)).fetchone()
+        return dict(row) if row else None
+
+    def record_referral(self, referred_user_id: int | str, code: str) -> dict:
+        """First-touch attribution of a user to the owner of the given code.
+
+        Returns {"status": ..., "referrer_user_id": ..., "code": ...} where status is one of
+        "attributed", "already_attributed", "self_referral", "unknown_code", "invalid".
+        Never overwrites an existing attribution and never raises for bad input.
+        """
+        uid = str(referred_user_id or "").strip()
+        c = str(code or "").strip()
+        if not uid or uid in ("0", "None") or not c or len(c) > 64:
+            return {"status": "invalid", "referrer_user_id": None, "code": c}
+        with self._lock:
+            row = self.conn.execute("SELECT user_id, code FROM referral_codes WHERE code=? COLLATE NOCASE",
+                                    (c,)).fetchone()
+            if not row:
+                return {"status": "unknown_code", "referrer_user_id": None, "code": c}
+            referrer = str(row["user_id"])
+            used = str(row["code"])
+            if referrer == uid:
+                return {"status": "self_referral", "referrer_user_id": referrer, "code": used}
+            existing = self.conn.execute("SELECT referrer_user_id FROM referrals WHERE referred_user_id=?",
+                                         (uid,)).fetchone()
+            if existing:
+                return {"status": "already_attributed", "referrer_user_id": str(existing["referrer_user_id"]),
+                        "code": used}
+            try:
+                self.conn.execute(
+                    "INSERT INTO referrals(referred_user_id, referrer_user_id, code_used, created_at) VALUES(?,?,?,?)",
+                    (uid, referrer, used, time.time()))
+                self.conn.commit()
+            except sqlite3.IntegrityError:
+                self.conn.rollback()
+                existing = self.conn.execute("SELECT referrer_user_id FROM referrals WHERE referred_user_id=?",
+                                             (uid,)).fetchone()
+                return {"status": "already_attributed",
+                        "referrer_user_id": str(existing["referrer_user_id"]) if existing else None, "code": used}
+        return {"status": "attributed", "referrer_user_id": referrer, "code": used}
+
+    def _referred_metrics_locked(self, referred_ids: list[str]) -> dict:
+        connected = 0
+        active = 0
+        volume = Decimal(0)
+        for rid in referred_ids:
+            if self.conn.execute("SELECT 1 FROM users WHERE user_id=?", (rid,)).fetchone():
+                connected += 1
+            rows = self.conn.execute(
+                "SELECT filled_qty, avg_price, price FROM orders WHERE user_id=? AND mode='live' "
+                "AND CAST(filled_qty AS REAL) > 0", (rid,)).fetchall()
+            if rows:
+                active += 1
+                for o in rows:
+                    volume += _live_fill_notional(o)
+        return {"connected_count": connected, "active_traders": active, "total_referred_volume": volume}
+
+    def get_referral_stats(self, user_id: int | str, recent_limit: int = 5) -> dict:
+        uid = str(user_id)
+        with self._lock:
+            code = self._referral_code_locked(uid)
+            rows = self.conn.execute(
+                "SELECT r.referred_user_id, r.referred_user_id AS user_id, r.code_used, r.created_at, b.username, b.first_name "
+                "FROM referrals r LEFT JOIN bot_users b ON b.user_id = r.referred_user_id "
+                "WHERE r.referrer_user_id=? ORDER BY r.created_at DESC", (uid,)).fetchall()
+            ids = [str(r["referred_user_id"]) for r in rows]
+            m = self._referred_metrics_locked(ids)
+            week_ago = time.time() - 7 * 86400
+            recent_7d = sum(1 for r in rows if float(r["created_at"] or 0) >= week_ago)
+        return {
+            "user_id": uid,
+            "code": code,
+            "invited_count": len(ids),
+            "connected_count": m["connected_count"],
+            "active_traders": m["active_traders"],
+            "total_referred_volume": m["total_referred_volume"],
+            "recent_count_7d": recent_7d,
+            "recent_referrals": [dict(r) for r in rows[:max(0, int(recent_limit))]],
+        }
+
+    def get_top_referrers(self, limit: int = 5) -> dict:
+        with self._lock:
+            total = int(self.conn.execute("SELECT COUNT(*) FROM referrals").fetchone()[0] or 0)
+            referrers = int(self.conn.execute("SELECT COUNT(DISTINCT referrer_user_id) FROM referrals").fetchone()[0] or 0)
+            groups = self.conn.execute(
+                "SELECT referrer_user_id, COUNT(*) AS n FROM referrals GROUP BY referrer_user_id").fetchall()
+            out = []
+            for g in groups:
+                rid = str(g["referrer_user_id"])
+                ids = [str(r["referred_user_id"]) for r in self.conn.execute(
+                    "SELECT referred_user_id FROM referrals WHERE referrer_user_id=?", (rid,)).fetchall()]
+                m = self._referred_metrics_locked(ids)
+                code_row = self.conn.execute("SELECT code FROM referral_codes WHERE user_id=?", (rid,)).fetchone()
+                u = self.conn.execute("SELECT username, first_name FROM bot_users WHERE user_id=?", (rid,)).fetchone()
+                out.append({
+                    "user_id": rid,
+                    "username": u["username"] if u else None,
+                    "first_name": u["first_name"] if u else None,
+                    "code": str(code_row["code"]) if code_row else None,
+                    "invited_count": len(ids),
+                    "connected_count": m["connected_count"],
+                    "active_traders": m["active_traders"],
+                    "referred_volume": m["total_referred_volume"],
+                })
+        out.sort(key=lambda x: (-x["invited_count"], -x["referred_volume"], x["user_id"]))
+        return {"total_referred_users": total, "total_referrers": referrers,
+                "top_referrers": out[:max(0, int(limit))]}
+
 
 class UserStore:
     """Strictly isolated per-user view over a shared Store."""

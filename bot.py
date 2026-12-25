@@ -208,6 +208,7 @@ def main_menu(engine: Engine | None = None, owner: bool = True, admin: bool | No
          InlineKeyboardButton("📊 Volume", callback_data="volume")],
         [InlineKeyboardButton("📈 Stats", callback_data="stats"),
          InlineKeyboardButton("⚙️ Limits", callback_data="limits")],
+        [InlineKeyboardButton("🔗 Referral", callback_data="referral:refresh")],
         [InlineKeyboardButton("🤖 Auto Trade", callback_data="auto"),
          InlineKeyboardButton("🛑 Stop Auto", callback_data="autostop")],
         [InlineKeyboardButton("🤖 Auto status", callback_data="autostatus"),
@@ -835,11 +836,13 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         extra = (f"\n\nYour Telegram user ID is <code>{uid}</code>. "
                  "Tap 🔒 Lock to restrict this bot to you, or set ALLOWED_TELEGRAM_USER_IDS.")
         kb = list(main_menu(engine, owner=menu_uses_server_key(context, engine), admin=is_owner(store, uid)).inline_keyboard) + [[InlineKeyboardButton("🔒 Lock bot to me", callback_data="lock")]]
-        await reply(update, HELP + f"\nMode: {mode_tag(engine)}" + extra, InlineKeyboardMarkup(kb))
+        ref_note = referral_start_note(store, uid, list(context.args or []))
+        await reply(update, HELP + f"\nMode: {mode_tag(engine)}" + extra + ref_note, InlineKeyboardMarkup(kb))
         return
-    extra = ""
+    ref_note = referral_start_note(store, uid, list(context.args or []))
+    extra = ref_note
     if not engine.client.has_key:
-        extra = "\n\n🔑 <b>Not connected yet.</b> Tap <b>🔑 Connect API Key</b> below to link your own True Markets account, or try Dry Run right away."
+        extra += "\n\n🔑 <b>Not connected yet.</b> Tap <b>🔑 Connect API Key</b> below to link your own True Markets account, or try Dry Run right away."
     await reply(update, HELP + f"\nMode: {mode_tag(engine)}" + extra,
                 main_menu(engine, owner=owner, admin=is_owner(store, uid)))
 
@@ -1276,6 +1279,10 @@ async def on_key_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not msg or not update.effective_user or not update.effective_chat:
         return
     awaiting = bool(context.user_data.get("awaiting_key"))
+    if (context.user_data.get("awaiting_referral_code") and msg.text and not awaiting
+            and not ("key_id" in msg.text and "private_key" in msg.text)):
+        await apply_referral_code(update, context, msg.text.strip())
+        return
     raw_text = None
     if msg.document:
         fname = (msg.document.file_name or "").lower()
@@ -1339,6 +1346,139 @@ async def on_key_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode=ParseMode.HTML)
 
 
+
+# ---------------- referrals ----------------
+REFERRAL_FALLBACK_USERNAME = "truemarketorderbot"
+REFERRAL_SHARE_TEXT = "Trade True Markets Arena orderbooks with this Telegram bot. Join with my link:"
+
+
+def bot_username(context) -> str:
+    bot = getattr(context, "bot", None)
+    name = (getattr(bot, "username", None) or "").strip().lstrip("@")
+    return name or REFERRAL_FALLBACK_USERNAME
+
+
+def referral_link(context, code: str) -> str:
+    return f"https://t.me/{bot_username(context)}?start=ref_{code}"
+
+
+def referral_share_url(link: str) -> str:
+    from urllib.parse import quote
+    return f"https://t.me/share/url?url={quote(link, safe='')}&text={quote(REFERRAL_SHARE_TEXT, safe='')}"
+
+
+def referral_text(store: Store, user_id: int, context) -> tuple[str, InlineKeyboardMarkup]:
+    s = store.get_referral_stats(user_id)
+    link = referral_link(context, s["code"])
+    lines = [
+        "🔗 <b>Your Referral Link</b>",
+        "",
+        f"<code>{esc(link)}</code>",
+        "",
+        f"Your code: <code>{esc(s['code'])}</code>",
+        "Tap the link to copy it, or use <b>📤 Share Link</b> to send it to friends.",
+        "",
+        "<b>Your referrals</b>",
+        f"👥 Invited: <b>{s['invited_count']}</b>",
+        f"🔑 Connected keys: <b>{s['connected_count']}</b>",
+        f"📈 Active traders: <b>{s['active_traders']}</b>",
+        f"💵 Referred volume: <b>{usd(s['total_referred_volume'])}</b>",
+    ]
+    if s["invited_count"]:
+        lines.append(f"🆕 Joined in the last 7 days: <b>{s['recent_count_7d']}</b>")
+        recent = s.get("recent_referrals") or []
+        if recent:
+            lines += ["", "<b>Latest joins</b>"]
+            now = time.time()
+            for r in recent:
+                lines.append(f"• {_user_label(r)} · {_ago(r['created_at'], now)}")
+    lines += [
+        "",
+        "Want a personal code? Send <code>/referral set yourcode</code>",
+        "<i>Codes are 3–24 characters: letters, numbers, _ or -.</i>",
+    ]
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📤 Share Link", url=referral_share_url(link))],
+        [InlineKeyboardButton("✏️ Customize Code", callback_data="referral:customize"),
+         InlineKeyboardButton("🔄 Refresh", callback_data="referral:refresh")],
+        [InlineKeyboardButton("⬅️ Back", callback_data="menu")],
+    ])
+    return "\n".join(lines), kb
+
+
+def referral_customize_prompt() -> tuple[str, InlineKeyboardMarkup]:
+    text = ("✏️ <b>Customize your referral code</b>\n\n"
+            "Send your new code now, or type it as a command:\n"
+            "<code>/referral set yourcode</code>\n\n"
+            "<i>3–24 characters: letters, numbers, underscores (_) or hyphens (-). "
+            "Codes are not case-sensitive and must be unique.</i>")
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="referral:refresh")]])
+    return text, kb
+
+
+async def apply_referral_code(update: Update, context: ContextTypes.DEFAULT_TYPE, raw_code: str) -> None:
+    from store import ReferralCodeError
+    store: Store = context.application.bot_data["store"]
+    uid = update.effective_user.id
+    try:
+        code = store.set_referral_code(uid, raw_code)
+    except ReferralCodeError as exc:
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✏️ Try another code", callback_data="referral:customize")],
+            [InlineKeyboardButton("⬅️ Back to Referral", callback_data="referral:refresh")],
+        ])
+        await reply(update, f"❌ {esc(exc)}", kb)
+        return
+    context.user_data["awaiting_referral_code"] = False
+    link = referral_link(context, code)
+    text, kb = referral_text(store, uid, context)
+    await reply(update, f"✅ <b>Referral code updated to</b> <code>{esc(code)}</code>\n"
+                        f"Your new link: <code>{esc(link)}</code>\n\n" + text, kb)
+
+
+async def cmd_referral(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await guard(update, context):
+        return
+    store: Store = context.application.bot_data["store"]
+    uid = update.effective_user.id
+    args = list(context.args or [])
+    if args:
+        sub = args[0].lower()
+        if sub == "set":
+            if len(args) < 2:
+                context.user_data["awaiting_referral_code"] = True
+                text, kb = referral_customize_prompt()
+                await reply(update, "Usage: <code>/referral set yourcode</code>\n\n" + text, kb)
+                return
+            if len(args) > 2:
+                await reply(update, "❌ Referral codes can't contain spaces. Usage: <code>/referral set yourcode</code>")
+                return
+            await apply_referral_code(update, context, args[1])
+            return
+        await reply(update, "Usage: /referral or <code>/referral set yourcode</code>")
+        return
+    context.user_data["awaiting_referral_code"] = False
+    text, kb = referral_text(store, uid, context)
+    await reply(update, text, kb)
+
+
+def referral_start_note(store: Store, uid: int, args) -> str:
+    """Handle /start ref_<code> deep links. Returns a short note (may be empty)."""
+    if not args:
+        return ""
+    payload = str(args[0] or "").strip()
+    if not payload.lower().startswith("ref_"):
+        return ""
+    code = payload[4:]
+    try:
+        res = store.record_referral(uid, code)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("referral attribution failed: %s", type(exc).__name__)
+        return ""
+    if res.get("status") == "attributed":
+        return f"\n\n🔗 <b>Welcome!</b> You joined through a referral link (code <code>{esc(res['code'])}</code>)."
+    return ""
+
 # ---------------- admin analytics ----------------
 ANALYTICS_VIEWS = ("overview", "daily", "weekly", "monthly")
 
@@ -1363,6 +1503,25 @@ def _user_label(u: dict) -> str:
     masked = ("…" + uid[-4:]) if len(uid) > 4 else uid
     name = esc(u.get("first_name") or "")
     return (name + " · " if name else "") + f"ID {masked}"
+
+
+def referrals_analytics_lines(store: Store) -> list[str]:
+    try:
+        r = store.get_top_referrers(limit=5)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("referral analytics failed: %s", type(exc).__name__)
+        return []
+    lines = ["", "🔗 <b>Referrals</b>",
+             f"• Referred users: <b>{r['total_referred_users']}</b> · Referrers: <b>{r['total_referrers']}</b>"]
+    if not r["top_referrers"]:
+        lines.append("• No referrals yet.")
+        return lines
+    lines.append("<b>Top referrers</b>")
+    for i, t in enumerate(r["top_referrers"], 1):
+        code = f" · <code>{esc(t['code'])}</code>" if t.get("code") else ""
+        lines.append(f"{i}. {_user_label(t)}{code} · {t['invited_count']} invited · "
+                     f"{t['connected_count']} connected · {usd(t['referred_volume'])}")
+    return lines
 
 
 def analytics_text(store: Store, view: str = "overview") -> str:
@@ -1421,6 +1580,7 @@ def analytics_text(store: Store, view: str = "overview") -> str:
             lines += ["", "<b>Recently active</b>"]
             for u in a["recent_users"]:
                 lines.append(f"• {_user_label(u)} · {_ago(u['last_seen'], now)} · {u['interaction_count']} taps")
+        lines += referrals_analytics_lines(store)
     return "\n".join(lines)
 
 
@@ -1657,6 +1817,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         if data == "menu":
             context.user_data["awaiting_key"] = False
+            context.user_data["awaiting_referral_code"] = False
             await reply(update, HELP + f"\nMode: {mode_tag(engine)}", menu)
         elif data == "connect":
             await cmd_connect(update, context)
@@ -1710,6 +1871,14 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             tf = normalize_timeframe(data.split(":", 1)[1]) if ":" in data else None
             text, tf = await stats_text(engine, tf)
             await reply(update, text, stats_keyboard(tf))
+        elif data == "referral:refresh":
+            context.user_data["awaiting_referral_code"] = False
+            text, kb = referral_text(store, update.effective_user.id, context)
+            await reply(update, text, kb)
+        elif data == "referral:customize":
+            context.user_data["awaiting_referral_code"] = True
+            text, kb = referral_customize_prompt()
+            await reply(update, text, kb)
         elif data == "deposit":
             await show_deposit_menu(update, engine)
         elif data.startswith("dep:"):
@@ -1849,6 +2018,8 @@ COMMANDS = {
     "pnlcard": cmd_pnlcard,
     "deposit": cmd_deposit,
     "analytics": cmd_analytics,
+    "referral": cmd_referral,
+    "referrals": cmd_referral,
 }
 
 
@@ -2001,6 +2172,7 @@ def build_app(token: str, engine: Engine, store: Store) -> Application:
                 BotCommand("stats", "📊 Stats: P&L, volume, maker ratio, Arena points"),
                 BotCommand("pnlcard", "📸 Shareable P&L card image"),
                 BotCommand("deposit", "💰 Deposit: your True Markets deposit address + QR"),
+                BotCommand("referral", "🔗 Referral: your personal invite link and referral stats"),
             ])
         except Exception as exc:  # noqa: BLE001
             log.warning("set_my_commands failed: %s", type(exc).__name__)
