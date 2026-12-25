@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup, Update
 from telegram.constants import ParseMode
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
                           MessageHandler, filters)
@@ -26,7 +26,14 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, Con
 import rules
 from engine import Engine, ROTATE_SYMBOL, STRATEGY_PRESETS, TradeError, maker_share, to_dec, usd
 from rules import D, fmt
-from store import Store
+from store import (
+    DEFAULT_MENU_LAYOUT,
+    MENU_BUTTON_LABELS,
+    MENU_CORE_BUTTONS,
+    MENU_LAYOUT_PRESETS,
+    MENU_OPTIONAL_BUTTONS,
+    Store,
+)
 import pnl_card
 import deposit
 import withdraw
@@ -221,6 +228,7 @@ def main_menu(engine: Engine | None = None, owner: bool = True, admin: bool | No
          InlineKeyboardButton("🛑 Stop Auto", callback_data="autostop")],
         [InlineKeyboardButton("🤖 Auto status", callback_data="autostatus"),
          InlineKeyboardButton("🛑 STOP ALL (kill switch)", callback_data="stop")],
+        [InlineKeyboardButton("⚙️ Settings", callback_data="set:main")],
     ])
     if engine is not None and engine.client.has_key and not owner:
         rows.append([InlineKeyboardButton("🔌 Disconnect Key", callback_data="disconnect")])
@@ -229,6 +237,36 @@ def main_menu(engine: Engine | None = None, owner: bool = True, admin: bool | No
     if admin if admin is not None else owner:
         rows.append([InlineKeyboardButton("📈 Analytics", callback_data="analytics:overview")])
     return InlineKeyboardMarkup(rows)
+
+
+
+
+def build_main_menu(store: Store, user_id: int | str) -> ReplyKeyboardMarkup:
+    """Build the user's personalized persistent Telegram ReplyKeyboardMarkup."""
+    enabled = store.get_menu_buttons(user_id)
+    rows: list[list[KeyboardButton]] = []
+    cur_row: list[KeyboardButton] = []
+    for key in enabled:
+        label = MENU_BUTTON_LABELS.get(key)
+        if not label:
+            continue
+        cur_row.append(KeyboardButton(label))
+        if len(cur_row) == 2:
+            rows.append(cur_row)
+            cur_row = []
+    if cur_row:
+        rows.append(cur_row)
+    # Core safety & trading buttons are always accessible at the bottom.
+    rows.append([KeyboardButton(label) for _, label in MENU_CORE_BUTTONS])
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
+
+
+main_reply_keyboard = build_main_menu
+
+
+REPLY_BUTTON_ACTIONS: dict[str, str] = {
+    label: key for key, label in [*MENU_CORE_BUTTONS, *MENU_OPTIONAL_BUTTONS]
+}
 
 
 def positions_keyboard(held_symbols: list[str]) -> InlineKeyboardMarkup:
@@ -270,9 +308,20 @@ def markets_keyboard(symbols: list[str], which: str = "all", sort_by: str = "mak
     return InlineKeyboardMarkup(rows)
 
 
-def symbol_keyboard(sym: str, engine: Engine) -> InlineKeyboardMarkup:
+def _effective_quick_sizes(engine: Engine, fallback: list[Decimal]) -> list[Decimal]:
     lim = engine.limits()["max_order"]
-    amounts = [a for a in (D(5), D(10), D(25), D(50)) if a <= lim][:3] or [lim]
+    saved = engine.quick_sizes()
+    usable = [a for a in saved if a <= lim]
+    if saved == list(rules.DEFAULT_QUICK_SIZES) and lim < D("100") and D("10") <= lim and D("10") not in usable:
+        usable = sorted([D("10"), *usable])
+    if usable:
+        return usable[:4]
+    fb = [a for a in fallback if a <= lim]
+    return fb[:4] or [lim]
+
+
+def symbol_keyboard(sym: str, engine: Engine) -> InlineKeyboardMarkup:
+    amounts = _effective_quick_sizes(engine, [D(5), D(10), D(25), D(50)])
     rows = [[InlineKeyboardButton(f"Buy ${fmt(a)}", callback_data=f"b:{sym}:{fmt(a)}") for a in amounts]]
     rows.append([InlineKeyboardButton("Sell 50% (limit)", callback_data=f"s50:{sym}"),
                  InlineKeyboardButton("Sell all (limit)", callback_data=f"sa:{sym}")])
@@ -311,7 +360,7 @@ def auto_market_keyboard(engine: Engine) -> InlineKeyboardMarkup:
     strat = engine.auto_strategy()
     rows = [
         preset_buttons_row(engine),
-        [InlineKeyboardButton("🔄 Auto-Rotate (Top 3 Active Pairs)", callback_data="arot:menu")],
+        [InlineKeyboardButton(f"🔄 Auto-Rotate (Top {engine.auto_rotate_top_n()} Active Pairs)", callback_data="arot:menu")],
         [InlineKeyboardButton(f"Execution: {strategy_label(strat)} (switch)", callback_data="amode:toggle")],
         [InlineKeyboardButton(f"⚖️ Maker Skew: {'ON' if engine.inventory_skew_enabled() else 'OFF'} (toggle)", callback_data="askew:toggle")],
     ]
@@ -330,8 +379,7 @@ def auto_market_keyboard(engine: Engine) -> InlineKeyboardMarkup:
 
 
 def arot_size_keyboard(engine: Engine) -> InlineKeyboardMarkup:
-    lim = engine.limits()["max_order"]
-    sizes = [a for a in AUTO_SIZES if a <= lim] or [lim]
+    sizes = _effective_quick_sizes(engine, AUTO_SIZES)
     rows = [[InlineKeyboardButton("$" + fmt(a), callback_data=f"arot:s:{fmt(a)}") for a in sizes]]
     rows.append([InlineKeyboardButton("⬅️ Auto Trade", callback_data="auto"),
                  InlineKeyboardButton("🏠 Menu", callback_data="menu")])
@@ -360,8 +408,7 @@ def arot_confirm_keyboard(amt: str, delay: str, top_n: int = 3, engine: Engine |
 
 
 def auto_size_keyboard(sym: str, engine: Engine) -> InlineKeyboardMarkup:
-    lim = engine.limits()["max_order"]
-    sizes = [a for a in AUTO_SIZES if a <= lim] or [lim]
+    sizes = _effective_quick_sizes(engine, AUTO_SIZES)
     rows = [[InlineKeyboardButton(f"${fmt(a)}", callback_data=f"as:{sym}:{fmt(a)}") for a in sizes]]
     rows.append([InlineKeyboardButton("⬅️ Markets", callback_data="auto"),
                  InlineKeyboardButton("🏠 Menu", callback_data="menu")])
@@ -989,6 +1036,14 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     extra = ref_note
     if not engine.client.has_key:
         extra += "\n\n🔑 <b>Not connected yet.</b> Tap <b>🔑 Connect API Key</b> below to link your own True Markets account, or try Dry Run right away."
+    if not update.callback_query and update.effective_chat and hasattr(update.effective_chat, "send_message"):
+        try:
+            await update.effective_chat.send_message(
+                "⌨️ Quick menu ready. Customize your buttons anytime in /settings.",
+                reply_markup=build_main_menu(store, uid),
+            )
+        except Exception:  # noqa: BLE001
+            pass
     await reply(update, HELP + f"\nMode: {mode_tag(engine)}" + extra,
                 main_menu(engine, owner=owner, admin=is_owner(store, uid)))
 
@@ -1466,6 +1521,10 @@ async def on_key_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not msg or not update.effective_user or not update.effective_chat:
         return
     awaiting = bool(context.user_data.get("awaiting_key"))
+    if not awaiting and await handle_reply_keyboard_button(update, context):
+        return
+    if not awaiting and await handle_settings_text(update, context):
+        return
     if not awaiting and await handle_withdraw_text(update, context):
         return
     if (context.user_data.get("awaiting_referral_code") and msg.text and not awaiting
@@ -2850,6 +2909,407 @@ async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await reply(update, text, kb)
 
 
+
+
+# ---------------- unified /settings hub & custom buttons ----------------
+SETTINGS_LIMIT_PRESETS: dict[str, list[Decimal]] = {
+    "max_order": [D("25"), D("50"), D("100"), D("250"), D("500")],
+    "max_vol": [D("1000"), D("5000"), D("15000"), D("30000")],
+    "max_loss": [D("25"), D("50"), D("100"), D("250"), D("500")],
+}
+
+SETTINGS_LIMIT_META: dict[str, tuple[str, str]] = {
+    "max_order": ("Max Order USD", "Maximum USD size of any single manual or auto order (min $1)."),
+    "max_vol": ("Daily Volume Limit", "Maximum total trading volume per UTC day (hard cap $30,000)."),
+    "max_loss": ("Daily Loss Limit", "Maximum realized daily loss before auto-trading halts."),
+}
+
+
+def clear_settings_input(context: ContextTypes.DEFAULT_TYPE) -> None:
+    context.user_data.pop("awaiting_settings_input", None)
+
+
+def _format_quick_sizes(sizes: list[Decimal]) -> str:
+    return " / ".join(f"${fmt(s)}" for s in sizes)
+
+
+def _layout_label(layout: str) -> str:
+    return {"compact": "Compact", "trader": "Trader", "full": "Full", "custom": "Custom"}.get(layout, "Trader")
+
+
+def settings_main_view(store: Store, uid: int | str, engine: Engine, owner: bool = False) -> tuple[str, InlineKeyboardMarkup]:
+    prefs = store.get_user_preferences(uid)
+    lim = engine.limits()
+    sizes = engine.quick_sizes()
+    preset = engine.active_preset()
+    preset_lbl = STRATEGY_PRESETS[preset]["label"] if preset in STRATEGY_PRESETS else "Custom"
+    key_meta = store.get_user_key_meta(uid)
+    if key_meta:
+        key_status = f"Connected (<code>{esc(key_meta['key_id'][:8])}…</code>)"
+    elif owner and engine.client.has_key:
+        key_status = "Connected (Server Owner Key)"
+    else:
+        key_status = "Not connected"
+
+    text = (
+        "⚙️ <b>Settings Hub</b>\n"
+        "Configure your buttons, strategy, risk caps, alerts &amp; API key in one place.\n\n"
+        f"• <b>Mode:</b> {mode_tag(engine)}\n"
+        f"• <b>Strategy:</b> {strategy_label(engine.auto_strategy())} · Preset: <b>{esc(preset_lbl)}</b>\n"
+        f"• <b>Maker Skew:</b> {'ON' if engine.inventory_skew_enabled() else 'OFF'} · "
+        f"<b>Auto-Rotate:</b> Top {prefs['auto_rotate_top_n']} pairs\n"
+        f"• <b>Limits:</b> Order {usd(lim['max_order'])} · Daily Vol {usd(lim['max_vol'])} · Loss {usd(lim['max_loss'])}\n"
+        f"• <b>Quick Sizes:</b> <code>{esc(_format_quick_sizes(sizes))}</code>\n"
+        f"• <b>Menu Keyboard:</b> {_layout_label(prefs['menu_layout'])} ({len(prefs['menu_buttons'])} shortcuts + 3 core)\n"
+        f"• <b>Alerts:</b> Loop {'ON' if prefs['loop_alerts'] else 'OFF'} · Recap {'ON' if prefs['daily_recap'] else 'OFF'} · "
+        f"LB: {'@handle' if prefs['leaderboard_public'] else 'Anonymous'}\n"
+        f"• <b>API Key:</b> {key_status}"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🎛 Customize Buttons", callback_data="set:buttons")],
+        [InlineKeyboardButton("🤖 Trading & Strategy", callback_data="set:trading"),
+         InlineKeyboardButton("🛡 Risk & Limits", callback_data="set:limits")],
+        [InlineKeyboardButton("🔔 Alerts & Privacy", callback_data="set:alerts"),
+         InlineKeyboardButton("🔑 Account & API", callback_data="set:account")],
+        [InlineKeyboardButton("🏠 Main Menu", callback_data="menu")],
+    ])
+    return text, kb
+
+
+def settings_buttons_view(store: Store, uid: int | str, engine: Engine) -> tuple[str, InlineKeyboardMarkup]:
+    prefs = store.get_user_preferences(uid)
+    sizes = engine.quick_sizes()
+    text = (
+        "🎛 <b>Customize Buttons</b>\n\n"
+        f"⌨️ <b>Menu Keyboard:</b> {_layout_label(prefs['menu_layout'])} ({len(prefs['menu_buttons'])} optional shortcuts + 3 core buttons)\n"
+        f"💵 <b>Quick Order Sizes:</b> <code>{esc(_format_quick_sizes(sizes))}</code>\n\n"
+        "Choose what you want to customize:"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("⌨️ Menu Keyboard Buttons", callback_data="set:menu")],
+        [InlineKeyboardButton("💵 Quick Order Sizes", callback_data="set:sizes")],
+        [InlineKeyboardButton("🔄 Refresh Keyboard Now", callback_data="set:menu:refresh")],
+        [InlineKeyboardButton("⬅️ Back to Settings", callback_data="set:main")],
+    ])
+    return text, kb
+
+
+def settings_menu_kb_view(store: Store, uid: int | str) -> tuple[str, InlineKeyboardMarkup]:
+    prefs = store.get_user_preferences(uid)
+    enabled = set(prefs["menu_buttons"])
+    lay = prefs["menu_layout"]
+    text = (
+        "⌨️ <b>Menu Keyboard Customization</b>\n\n"
+        f"Active layout: <b>{_layout_label(lay)}</b> ({len(enabled)} shortcuts enabled)\n"
+        "Tap any shortcut below to toggle it on/off, or pick a one-tap layout preset. "
+        "Your Telegram keyboard updates immediately.\n\n"
+        "<i>Core buttons (🤖 Auto Trade, 🛑 Stop, ⚙️ Settings) always stay pinned for safety.</i>"
+    )
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(f"Compact{' ✓' if lay == 'compact' else ''}", callback_data="set:menu:layout:compact"),
+            InlineKeyboardButton(f"Trader{' ✓' if lay == 'trader' else ''}", callback_data="set:menu:layout:trader"),
+            InlineKeyboardButton(f"Full{' ✓' if lay == 'full' else ''}", callback_data="set:menu:layout:full"),
+        ],
+    ]
+    cur_row: list[InlineKeyboardButton] = []
+    for key, label in MENU_OPTIONAL_BUTTONS:
+        mark = "✅" if key in enabled else "⬜"
+        cur_row.append(InlineKeyboardButton(f"{mark} {label}", callback_data=f"set:menu:tog:{key}"))
+        if len(cur_row) == 2:
+            rows.append(cur_row)
+            cur_row = []
+    if cur_row:
+        rows.append(cur_row)
+    rows.append([InlineKeyboardButton("♻️ Reset Defaults", callback_data="set:menu:reset")])
+    rows.append([
+        InlineKeyboardButton("⬅️ Customize Buttons", callback_data="set:buttons"),
+        InlineKeyboardButton("⬅️ Back to Settings", callback_data="set:main"),
+    ])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def settings_quick_sizes_view(store: Store, uid: int | str, engine: Engine) -> tuple[str, InlineKeyboardMarkup]:
+    sizes = engine.quick_sizes()
+    lim = engine.limits()["max_order"]
+    over = [s for s in sizes if s > lim]
+    note = ""
+    if over:
+        note = (f"\n⚠️ <i>Note: sizes above your current Max Order ({usd(lim)}) are hidden on trade pickers "
+                "until you raise Max Order in Risk &amp; Limits.</i>")
+    text = (
+        "💵 <b>Custom Quick-Size Buttons</b>\n\n"
+        f"Current buttons: <b>{esc(_format_quick_sizes(sizes))}</b>\n"
+        f"Active Max Order cap: <b>{usd(lim)}</b>{note}\n\n"
+        "Pick a preset pack or enter 4 custom USD amounts:"
+    )
+    def _is_pack(name: str) -> bool:
+        return list(rules.QUICK_SIZE_PRESETS[name]) == sizes
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"Micro: $10/$25/$50/$100{' ✓' if _is_pack('micro') else ''}", callback_data="set:sizes:preset:micro")],
+        [InlineKeyboardButton(f"Standard: $25/$50/$100/$250{' ✓' if _is_pack('standard') else ''}", callback_data="set:sizes:preset:standard")],
+        [InlineKeyboardButton(f"Pro: $100/$250/$500/$1000{' ✓' if _is_pack('pro') else ''}", callback_data="set:sizes:preset:pro")],
+        [InlineKeyboardButton("✏️ Enter Custom Sizes", callback_data="set:sizes:custom"),
+         InlineKeyboardButton("♻️ Reset Defaults", callback_data="set:sizes:reset")],
+        [InlineKeyboardButton("⬅️ Customize Buttons", callback_data="set:buttons"),
+         InlineKeyboardButton("⬅️ Back to Settings", callback_data="set:main")],
+    ])
+    return text, kb
+
+
+def settings_trading_view(store: Store, uid: int | str, engine: Engine) -> tuple[str, InlineKeyboardMarkup]:
+    prefs = store.get_user_preferences(uid)
+    strat = engine.auto_strategy()
+    skew_on = engine.inventory_skew_enabled()
+    rot_n = int(prefs.get("auto_rotate_top_n", 3))
+    preset = engine.active_preset()
+    preset_lbl = STRATEGY_PRESETS[preset]["label"] if preset in STRATEGY_PRESETS else "Custom"
+    text = (
+        "🤖 <b>Trading &amp; Strategy</b>\n\n"
+        f"• <b>Mode:</b> {mode_tag(engine)}\n"
+        f"• <b>Strategy Preset:</b> <b>{esc(preset_lbl)}</b>\n"
+        f"• <b>Default Quote Mode:</b> <b>{strategy_label(strat)}</b>\n"
+        f"• <b>Inventory-Aware Maker Skew:</b> <b>{'ON' if skew_on else 'OFF'}</b>\n"
+        f"• <b>Auto-Rotate Pair Count:</b> <b>Top {rot_n} pairs</b>"
+    )
+    mode_btn = (
+        InlineKeyboardButton("🟢 Switch to Live Mode", callback_data="set:mode:live")
+        if engine.is_dry else
+        InlineKeyboardButton("🧪 Switch to Dry-Run", callback_data="set:mode:dry")
+    )
+    preset_row = [
+        InlineKeyboardButton(
+            f"{STRATEGY_PRESETS[k]['label']}{' ✓' if preset == k else ''}",
+            callback_data=f"set:preset:{k}",
+        )
+        for k in ("safe", "balanced", "fast")
+    ]
+    rot_row = [
+        InlineKeyboardButton(f"Top {n}{' ✓' if rot_n == n else ''}", callback_data=f"set:rot:{n}")
+        for n in (2, 3, 5)
+    ]
+    kb = InlineKeyboardMarkup([
+        [mode_btn],
+        preset_row,
+        [InlineKeyboardButton(f"Quote Mode: {strategy_label(strat)} (switch)", callback_data="set:quote:toggle")],
+        [InlineKeyboardButton(f"⚖️ Maker Skew: {'ON' if skew_on else 'OFF'} (toggle)", callback_data="set:skew:toggle")],
+        rot_row,
+        [InlineKeyboardButton("⬅️ Back to Settings", callback_data="set:main")],
+    ])
+    return text, kb
+
+
+def settings_limits_view(engine: Engine) -> tuple[str, InlineKeyboardMarkup]:
+    lim = engine.limits()
+    used_vol = engine.daily_volume()
+    text = (
+        "🛡 <b>Risk &amp; Limits</b>\n\n"
+        f"• <b>Max Order USD:</b> <b>{usd(lim['max_order'])}</b>\n"
+        f"• <b>Daily Volume Limit:</b> <b>{usd(lim['max_vol'])}</b> (hard cap $30,000)\n"
+        f"• <b>Daily Loss Limit:</b> <b>{usd(lim['max_loss'])}</b>\n"
+        f"• <b>Today's Volume ({'DRY' if engine.is_dry else 'LIVE'}):</b> {usd(used_vol)}\n\n"
+        "Select a limit to edit:"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"💵 Max Order ({usd(lim['max_order'])})", callback_data="set:lim:max_order")],
+        [InlineKeyboardButton(f"📊 Daily Volume ({usd(lim['max_vol'])})", callback_data="set:lim:max_vol")],
+        [InlineKeyboardButton(f"🛑 Daily Loss ({usd(lim['max_loss'])})", callback_data="set:lim:max_loss")],
+        [InlineKeyboardButton("⬅️ Back to Settings", callback_data="set:main")],
+    ])
+    return text, kb
+
+
+def settings_limit_edit_view(engine: Engine, limit_name: str) -> tuple[str, InlineKeyboardMarkup]:
+    lim = engine.limits()
+    cur = lim[limit_name]
+    title, desc = SETTINGS_LIMIT_META[limit_name]
+    text = (
+        f"🛡 <b>Edit {esc(title)}</b>\n\n"
+        f"Current value: <b>{usd(cur)}</b>\n"
+        f"{esc(desc)}\n\n"
+        "Pick a quick preset or enter a custom USD amount:"
+    )
+    presets = SETTINGS_LIMIT_PRESETS[limit_name]
+    btn_row: list[InlineKeyboardButton] = []
+    rows: list[list[InlineKeyboardButton]] = []
+    for val in presets:
+        lbl = f"${fmt(val)}{' ✓' if cur == val else ''}"
+        btn_row.append(InlineKeyboardButton(lbl, callback_data=f"set:lim:set:{limit_name}:{fmt(val)}"))
+        if len(btn_row) == 3:
+            rows.append(btn_row)
+            btn_row = []
+    if btn_row:
+        rows.append(btn_row)
+    rows.append([InlineKeyboardButton("✏️ Enter Custom Amount", callback_data=f"set:lim:custom:{limit_name}")])
+    rows.append([
+        InlineKeyboardButton("⬅️ Risk & Limits", callback_data="set:limits"),
+        InlineKeyboardButton("⬅️ Back to Settings", callback_data="set:main"),
+    ])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def settings_alerts_view(store: Store, uid: int | str) -> tuple[str, InlineKeyboardMarkup]:
+    prefs = store.get_user_preferences(uid)
+    loop_on = bool(prefs["loop_alerts"])
+    recap_on = bool(prefs["daily_recap"])
+    lb_pub = bool(prefs["leaderboard_public"])
+    text = (
+        "🔔 <b>Alerts &amp; Privacy</b>\n\n"
+        f"• <b>Loop Alerts:</b> {'✅ ON' if loop_on else '🔕 OFF'} (instant ping on stop or cap hit)\n"
+        f"• <b>Daily Recap Digest:</b> {'✅ ON' if recap_on else '🔕 OFF'} (daily volume, fills &amp; PnL)\n"
+        f"• <b>Leaderboard Privacy:</b> {'🌐 Show @handle' if lb_pub else '🕶 Anonymous'}"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"Loop Alerts: {'ON ✅' if loop_on else 'OFF 🔕'}", callback_data="set:alerts:loop")],
+        [InlineKeyboardButton(f"Daily Recap: {'ON ✅' if recap_on else 'OFF 🔕'}", callback_data="set:alerts:recap")],
+        [InlineKeyboardButton("📊 Send Recap Now", callback_data="set:alerts:recap_now")],
+        [InlineKeyboardButton(f"Leaderboard: {'Show @handle 🌐' if lb_pub else 'Anonymous 🕶'}", callback_data="set:alerts:lb")],
+        [InlineKeyboardButton("⬅️ Back to Settings", callback_data="set:main")],
+    ])
+    return text, kb
+
+
+def settings_account_view(store: Store, uid: int | str, engine: Engine, owner: bool = False) -> tuple[str, InlineKeyboardMarkup]:
+    key_meta = store.get_user_key_meta(uid)
+    if key_meta:
+        conn_dt = datetime.fromtimestamp(key_meta["connected_at"], tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        status_block = (
+            "🟢 <b>Status:</b> Connected (Encrypted User Key)\n"
+            f"🔑 <b>Key Fingerprint:</b> <code>{esc(key_meta['key_id'][:8])}…{esc(key_meta['key_id'][-4:])}</code>\n"
+            f"🕒 <b>Connected:</b> {esc(conn_dt)}"
+        )
+    elif owner and engine.client.has_key:
+        status_block = (
+            "🟢 <b>Status:</b> Connected (Server Owner Key)\n"
+            "🔑 <b>Source:</b> Loaded from server environment"
+        )
+    else:
+        status_block = (
+            "⚪ <b>Status:</b> Not connected\n"
+            "Connect your True Markets ES256 API key to trade live funds."
+        )
+    text = (
+        "🔑 <b>Account &amp; API</b>\n\n"
+        f"{status_block}\n"
+        f"• <b>Active Mode:</b> {mode_tag(engine)}"
+    )
+    rows: list[list[InlineKeyboardButton]] = []
+    if engine.client.has_key:
+        rows.append([
+            InlineKeyboardButton("🔄 Sync Account", callback_data="set:acct:sync"),
+            InlineKeyboardButton("📥 Export CSV", callback_data="set:acct:export"),
+        ])
+        if key_meta:
+            rows.append([InlineKeyboardButton("🔌 Disconnect API Key", callback_data="set:acct:disc_confirm")])
+    else:
+        rows.append([
+            InlineKeyboardButton("🔑 Connect API Key", callback_data="connect"),
+            InlineKeyboardButton("📥 Export CSV", callback_data="set:acct:export"),
+        ])
+    rows.append([InlineKeyboardButton("⬅️ Back to Settings", callback_data="set:main")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def settings_disconnect_confirm_view() -> tuple[str, InlineKeyboardMarkup]:
+    text = (
+        "⚠️ <b>Disconnect API Key?</b>\n\n"
+        "This will stop any running Auto Trade loops, wipe your encrypted API key from the bot, "
+        "and return your account to 🧪 DRY-RUN.\n\n"
+        "Your funds on True Markets are untouched."
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Yes, Disconnect Key", callback_data="set:acct:disc_yes")],
+        [InlineKeyboardButton("⬅️ Cancel", callback_data="set:account")],
+    ])
+    return text, kb
+
+
+async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await guard(update, context):
+        return
+    clear_settings_input(context)
+    store: Store = context.application.bot_data["store"]
+    uid = update.effective_user.id
+    engine = E(context, update)
+    owner = menu_uses_server_key(context, engine)
+    text, kb = settings_main_view(store, uid, engine, owner=owner)
+    await reply(update, text, kb)
+
+
+async def handle_settings_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    pending = context.user_data.get("awaiting_settings_input")
+    if not pending or not update.effective_message or not update.effective_message.text:
+        return False
+    raw = update.effective_message.text.strip()
+    store: Store = context.application.bot_data["store"]
+    uid = update.effective_user.id
+    engine = E(context, update)
+
+    if pending == "quick_sizes":
+        try:
+            sizes = rules.parse_quick_sizes(raw)
+        except rules.RuleError as exc:
+            await reply(update, f"❌ {esc(exc)}\n\nSend 4 USD amounts (e.g. <code>15, 40, 120, 300</code>) or tap Cancel.",
+                        InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="set:sizes")]]))
+            return True
+        store.set_quick_sizes(uid, sizes)
+        clear_settings_input(context)
+        text, kb = settings_quick_sizes_view(store, uid, engine)
+        await reply(update, f"✅ Quick sizes updated to <b>{esc(_format_quick_sizes(sizes))}</b>.\n\n" + text, kb)
+        return True
+
+    if isinstance(pending, str) and pending.startswith("limit:"):
+        lim_name = pending.split(":", 1)[1]
+        if lim_name not in SETTINGS_LIMIT_META:
+            clear_settings_input(context)
+            return False
+        try:
+            val = to_dec(raw.lstrip("$").replace(",", ""), "usd")
+            engine.set_limit(lim_name, val)
+        except TradeError as exc:
+            await reply(update, f"❌ {esc(exc)}\n\nSend a valid USD amount or tap Cancel.",
+                        InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data=f"set:lim:{lim_name}")]]))
+            return True
+        clear_settings_input(context)
+        text, kb = settings_limits_view(engine)
+        await reply(update, f"✅ Updated <b>{esc(SETTINGS_LIMIT_META[lim_name][0])}</b> to <b>{usd(val)}</b>.\n\n" + text, kb)
+        return True
+
+    return False
+
+
+async def handle_reply_keyboard_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    msg = update.effective_message
+    if not msg or not msg.text:
+        return False
+    action = REPLY_BUTTON_ACTIONS.get(msg.text.strip())
+    if not action:
+        return False
+    clear_settings_input(context)
+    context.user_data["awaiting_referral_code"] = False
+    clear_withdraw(context)
+    dispatch = {
+        "auto": cmd_auto,
+        "stop": cmd_stop,
+        "settings": cmd_settings,
+        "markets": cmd_markets,
+        "balance": cmd_balance,
+        "stats": cmd_stats,
+        "leaderboard": cmd_leaderboard,
+        "execution": cmd_execution,
+        "referral": cmd_referral,
+        "withdraw": cmd_withdraw,
+        "export": cmd_export,
+        "alerts": cmd_alerts,
+        "deposit": cmd_deposit,
+    }
+    fn = dispatch.get(action)
+    if fn is None:
+        return False
+    await fn(update, context)
+    return True
+
+
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     data0 = q.data or ""
@@ -2886,6 +3346,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         if not (data == "withdraw" or data.startswith("wd:")):
             clear_withdraw(context)
+        if not data.startswith("set:"):
+            clear_settings_input(context)
         if data == "menu":
             context.user_data["awaiting_key"] = False
             context.user_data["awaiting_referral_code"] = False
@@ -3140,7 +3602,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             arot_delay_keyboard(amt))
             elif act in ("d", "n", "mode") and len(parts) >= 4:
                 amt, delay = parts[2], parts[3]
-                top_n = int(parts[4]) if len(parts) >= 5 else 3
+                top_n = int(parts[4]) if len(parts) >= 5 else engine.auto_rotate_top_n()
                 if act == "mode":
                     nxt = "taker" if engine.auto_strategy() == "maker" else "maker"
                     engine.set_auto_strategy(nxt)
@@ -3157,6 +3619,193 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif act == "g" and len(parts) >= 5:
                 amt, delay, top_n = parts[2], parts[3], int(parts[4])
                 await start_auto_rotate_and_reply(update, engine, D(amt), float(delay), top_n=top_n)
+        elif data.startswith("set:"):
+            uid = update.effective_user.id
+            owner_flag = menu_uses_server_key(context, engine)
+            parts = data.split(":")
+            sec = parts[1] if len(parts) > 1 else "main"
+            if sec == "main":
+                clear_settings_input(context)
+                text, kb = settings_main_view(store, uid, engine, owner=owner_flag)
+                await reply(update, text, kb)
+            elif sec == "buttons":
+                clear_settings_input(context)
+                text, kb = settings_buttons_view(store, uid, engine)
+                await reply(update, text, kb)
+            elif sec == "menu":
+                clear_settings_input(context)
+                sub = parts[2] if len(parts) > 2 else "view"
+                refresh_kb = False
+                toast = "⌨️ Menu keyboard updated."
+                if sub == "tog" and len(parts) >= 4:
+                    key = parts[3]
+                    now_on, _ = store.toggle_menu_button(uid, key)
+                    lbl = MENU_BUTTON_LABELS.get(key, key)
+                    toast = f"⌨️ Menu keyboard updated ({lbl} {'added' if now_on else 'removed'})."
+                    refresh_kb = True
+                elif sub == "layout" and len(parts) >= 4:
+                    lay = parts[3]
+                    store.apply_menu_layout(uid, lay)
+                    toast = f"⌨️ Menu keyboard updated ({_layout_label(lay)} layout)."
+                    refresh_kb = True
+                elif sub == "reset":
+                    store.apply_menu_layout(uid, DEFAULT_MENU_LAYOUT)
+                    toast = "⌨️ Menu keyboard reset to Trader defaults."
+                    refresh_kb = True
+                elif sub == "refresh":
+                    toast = "⌨️ Menu keyboard refreshed."
+                    refresh_kb = True
+                text, kb = settings_menu_kb_view(store, uid)
+                await reply(update, text, kb)
+                if refresh_kb and update.effective_chat and hasattr(update.effective_chat, "send_message"):
+                    try:
+                        await update.effective_chat.send_message(toast, reply_markup=build_main_menu(store, uid))
+                    except Exception:  # noqa: BLE001
+                        pass
+            elif sec == "sizes":
+                sub = parts[2] if len(parts) > 2 else "view"
+                if sub == "preset" and len(parts) >= 4 and parts[3] in rules.QUICK_SIZE_PRESETS:
+                    clear_settings_input(context)
+                    store.set_quick_sizes(uid, list(rules.QUICK_SIZE_PRESETS[parts[3]]))
+                    text, kb = settings_quick_sizes_view(store, uid, engine)
+                    await reply(update, text, kb)
+                elif sub == "reset":
+                    clear_settings_input(context)
+                    store.set_quick_sizes(uid, list(rules.DEFAULT_QUICK_SIZES))
+                    text, kb = settings_quick_sizes_view(store, uid, engine)
+                    await reply(update, text, kb)
+                elif sub == "custom":
+                    context.user_data["awaiting_settings_input"] = "quick_sizes"
+                    await reply(
+                        update,
+                        "✏️ <b>Enter 4 Custom Quick-Size USD Amounts</b>\n\n"
+                        "Send 4 distinct USD amounts separated by commas or spaces, e.g.:\n"
+                        "<code>15, 40, 120, 300</code>\n\n"
+                        "Each amount must be between $1 and $30,000.",
+                        InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="set:sizes")]]),
+                    )
+                else:
+                    clear_settings_input(context)
+                    text, kb = settings_quick_sizes_view(store, uid, engine)
+                    await reply(update, text, kb)
+            elif sec == "trading":
+                clear_settings_input(context)
+                text, kb = settings_trading_view(store, uid, engine)
+                await reply(update, text, kb)
+            elif sec == "mode" and len(parts) >= 3:
+                clear_settings_input(context)
+                want = parts[2]
+                if want == "dry":
+                    engine.set_mode("dry")
+                    text, kb = settings_trading_view(store, uid, engine)
+                    await reply(update, "✅ Switched to 🧪 DRY-RUN.\n\n" + text, kb)
+                elif want == "live":
+                    if not engine.client.has_key:
+                        kb = InlineKeyboardMarkup([
+                            [InlineKeyboardButton("🔑 Connect API Key", callback_data="connect")],
+                            [InlineKeyboardButton("⬅️ Back to Settings", callback_data="set:trading")],
+                        ])
+                        await reply(update, "🔑 Live mode needs your True Markets API key first.", kb)
+                    else:
+                        try:
+                            await engine.client.auth.access_token()
+                        except Exception as exc:  # noqa: BLE001
+                            await reply(
+                                update,
+                                f"❌ API key check failed ({esc(type(exc).__name__)}). Live mode not enabled.",
+                                InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Trading & Strategy", callback_data="set:trading")]]),
+                            )
+                        else:
+                            text, kb = live_confirm_prompt(engine)
+                            await reply(update, text, kb)
+            elif sec == "preset" and len(parts) >= 3:
+                clear_settings_input(context)
+                engine.apply_preset(parts[2])
+                text, kb = settings_trading_view(store, uid, engine)
+                await reply(update, text, kb)
+            elif sec == "quote" and len(parts) >= 3 and parts[2] == "toggle":
+                clear_settings_input(context)
+                nxt = "taker" if engine.auto_strategy() == "maker" else "maker"
+                engine.set_auto_strategy(nxt)
+                text, kb = settings_trading_view(store, uid, engine)
+                await reply(update, text, kb)
+            elif sec == "skew" and len(parts) >= 3 and parts[2] == "toggle":
+                clear_settings_input(context)
+                engine.set_inventory_skew(not engine.inventory_skew_enabled())
+                text, kb = settings_trading_view(store, uid, engine)
+                await reply(update, text, kb)
+            elif sec == "rot" and len(parts) >= 3:
+                clear_settings_input(context)
+                engine.set_auto_rotate_top_n(int(parts[2]))
+                text, kb = settings_trading_view(store, uid, engine)
+                await reply(update, text, kb)
+            elif sec == "limits":
+                clear_settings_input(context)
+                text, kb = settings_limits_view(engine)
+                await reply(update, text, kb)
+            elif sec == "lim" and len(parts) >= 3:
+                sub = parts[2]
+                if sub in SETTINGS_LIMIT_META:
+                    clear_settings_input(context)
+                    text, kb = settings_limit_edit_view(engine, sub)
+                    await reply(update, text, kb)
+                elif sub == "set" and len(parts) >= 5 and parts[3] in SETTINGS_LIMIT_META:
+                    clear_settings_input(context)
+                    engine.set_limit(parts[3], D(parts[4]))
+                    text, kb = settings_limits_view(engine)
+                    await reply(update, text, kb)
+                elif sub == "custom" and len(parts) >= 4 and parts[3] in SETTINGS_LIMIT_META:
+                    lim_name = parts[3]
+                    context.user_data["awaiting_settings_input"] = f"limit:{lim_name}"
+                    title, desc = SETTINGS_LIMIT_META[lim_name]
+                    await reply(
+                        update,
+                        f"✏️ <b>Enter Custom {esc(title)}</b>\n\n{esc(desc)}\n\nSend a USD amount (e.g. <code>75</code>):",
+                        InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data=f"set:lim:{lim_name}")]]),
+                    )
+            elif sec == "alerts":
+                clear_settings_input(context)
+                sub = parts[2] if len(parts) > 2 else "view"
+                prefs = store.get_user_preferences(uid)
+                if sub == "loop":
+                    store.set_user_preferences(uid, loop_alerts=not prefs["loop_alerts"])
+                    text, kb = settings_alerts_view(store, uid)
+                    await reply(update, text, kb)
+                elif sub == "recap":
+                    store.set_user_preferences(uid, daily_recap=not prefs["daily_recap"])
+                    text, kb = settings_alerts_view(store, uid)
+                    await reply(update, text, kb)
+                elif sub == "lb":
+                    store.set_user_preferences(uid, leaderboard_public=not prefs["leaderboard_public"])
+                    text, kb = settings_alerts_view(store, uid)
+                    await reply(update, text, kb)
+                elif sub == "recap_now":
+                    recap_txt = await daily_recap_text(engine)
+                    await reply(update, recap_txt, InlineKeyboardMarkup([
+                        [InlineKeyboardButton("⬅️ Alerts & Privacy", callback_data="set:alerts"),
+                         InlineKeyboardButton("⬅️ Back to Settings", callback_data="set:main")],
+                    ]))
+                else:
+                    text, kb = settings_alerts_view(store, uid)
+                    await reply(update, text, kb)
+            elif sec == "account":
+                clear_settings_input(context)
+                text, kb = settings_account_view(store, uid, engine, owner=owner_flag)
+                await reply(update, text, kb)
+            elif sec == "acct" and len(parts) >= 3:
+                clear_settings_input(context)
+                sub = parts[2]
+                if sub == "sync":
+                    synced = await engine.sync_live_fills(max_age=0) if engine.client.has_key else 0
+                    text, kb = settings_account_view(store, uid, engine, owner=owner_flag)
+                    await reply(update, f"✅ Account synced ({synced} recent fill(s) checked).\n\n" + text, kb)
+                elif sub == "export":
+                    await send_export_csv(update, engine, scope="live")
+                elif sub == "disc_confirm":
+                    text, kb = settings_disconnect_confirm_view()
+                    await reply(update, text, kb)
+                elif sub == "disc_yes":
+                    await disconnect_user(update, context)
         elif data == "live:yes":
             if not engine.client.has_key:
                 await reply(update, "🔑 Connect your API key first with /connect before enabling LIVE mode.", menu)
@@ -3201,6 +3850,7 @@ COMMANDS = {
     "execution": cmd_execution,
     "export": cmd_export,
     "status": cmd_status,
+    "settings": cmd_settings,
 }
 
 
@@ -3350,6 +4000,7 @@ def build_app(token: str, engine: Engine, store: Store) -> Application:
                 BotCommand("connect", "🔑 Connect your own True Markets API key"),
                 BotCommand("disconnect", "🔌 Remove your saved API key"),
                 BotCommand("start", "Main menu"),
+                BotCommand("settings", "⚙️ Settings: buttons, quick sizes, limits & alerts"),
                 BotCommand("markets", "Arena books with live prices"),
                 BotCommand("buy", "Limit buy: /buy SYMBOL USD [price]"),
                 BotCommand("sell", "Limit sell: /sell SYMBOL QTY|all [price]"),

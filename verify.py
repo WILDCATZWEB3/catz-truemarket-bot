@@ -3420,6 +3420,296 @@ async def test_markets_skew_execution_export() -> None:
             except FileNotFoundError:
                 pass
 
+
+
+async def test_settings_hub_and_custom_buttons() -> None:
+    print("\n== 16. Unified /settings hub, custom menu buttons, quick sizes & migration ==")
+    import sqlite3
+    import tempfile
+    from types import SimpleNamespace as _NS
+    import bot as bot_mod
+    from telegram import ReplyKeyboardMarkup
+
+    # --- A. rules.parse_quick_sizes & validate_limit_value ---
+    parsed = rules.parse_quick_sizes("300, $15, 120, 40")
+    check("parse_quick_sizes parses, strips $, and sorts ascending",
+          parsed == [D("15"), D("40"), D("120"), D("300")], str(parsed))
+
+    def _raises_rule(fn) -> bool:
+        try:
+            fn()
+            return False
+        except rules.RuleError:
+            return True
+
+    check("parse_quick_sizes rejects fewer than 4 values",
+          _raises_rule(lambda: rules.parse_quick_sizes("10, 20, 30")))
+    check("parse_quick_sizes rejects duplicates",
+          _raises_rule(lambda: rules.parse_quick_sizes("10, 10, 20, 30")))
+    check("parse_quick_sizes rejects values below $1",
+          _raises_rule(lambda: rules.parse_quick_sizes("0.5, 10, 20, 30")))
+    check("parse_quick_sizes rejects values above $30,000",
+          _raises_rule(lambda: rules.parse_quick_sizes("10, 20, 30, 30001")))
+    check("validate_limit_value caps max_vol at $30,000",
+          rules.validate_limit_value("max_vol", D("30000")) == D("30000")
+          and _raises_rule(lambda: rules.validate_limit_value("max_vol", D("30000.01"))))
+
+    # --- B. Legacy SQLite migration for user_preferences ---
+    tmp_db = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+    tmp_db.close()
+    try:
+        raw_conn = sqlite3.connect(tmp_db.name)
+        raw_conn.execute("""
+            CREATE TABLE user_preferences (
+              user_id TEXT PRIMARY KEY,
+              leaderboard_public INTEGER NOT NULL DEFAULT 0,
+              loop_alerts INTEGER NOT NULL DEFAULT 1,
+              daily_recap INTEGER NOT NULL DEFAULT 1,
+              recap_last_sent_day TEXT,
+              active_preset TEXT,
+              inventory_skew_enabled INTEGER NOT NULL DEFAULT 1,
+              updated_at REAL NOT NULL
+            )
+        """)
+        raw_conn.execute(
+            "INSERT INTO user_preferences(user_id, leaderboard_public, loop_alerts, daily_recap, active_preset, inventory_skew_enabled, updated_at) "
+            "VALUES('legacy-u1', 1, 0, 1, 'safe', 0, 1700000000)"
+        )
+        raw_conn.commit()
+        raw_conn.close()
+
+        st = Store(tmp_db.name)
+        pref_cols = {r["name"] for r in st.conn.execute("PRAGMA table_info(user_preferences)").fetchall()}
+        check("Legacy user_preferences migrated with menu_layout, menu_buttons_json, quick_sizes_json, auto_rotate_top_n",
+              {"menu_layout", "menu_buttons_json", "quick_sizes_json", "auto_rotate_top_n"}.issubset(pref_cols),
+              str(sorted(pref_cols)))
+
+        leg_p = st.get_user_preferences("legacy-u1")
+        check("Legacy user row preserved and populated with clean defaults",
+              leg_p["leaderboard_public"] is True
+              and leg_p["loop_alerts"] is False
+              and leg_p["active_preset"] == "safe"
+              and leg_p["inventory_skew_enabled"] is False
+              and leg_p["menu_layout"] == "trader"
+              and leg_p["quick_sizes"] == ["25", "50", "100", "250"]
+              and leg_p["auto_rotate_top_n"] == 3,
+              str(leg_p))
+
+        # --- C. Menu keyboard customization, layout presets & core button guarantee ---
+        uid = 99001
+        default_btns = st.get_menu_buttons(uid)
+        check("Default menu layout is Trader with 6 shortcuts",
+              default_btns == ["markets", "balance", "stats", "execution", "alerts", "withdraw"],
+              str(default_btns))
+
+        now_on, p_tog = st.toggle_menu_button(uid, "leaderboard")
+        check("Toggling leaderboard ON adds it and sets layout=custom",
+              now_on is True and "leaderboard" in p_tog["menu_buttons"] and p_tog["menu_layout"] == "custom")
+
+        now_on2, p_tog2 = st.toggle_menu_button(uid, "markets")
+        check("Toggling markets OFF removes it",
+              now_on2 is False and "markets" not in p_tog2["menu_buttons"])
+
+        p_compact = st.apply_menu_layout(uid, "compact")
+        check("Applying Compact preset sets compact shortcuts",
+              p_compact["menu_layout"] == "compact" and p_compact["menu_buttons"] == ["markets", "balance"])
+
+        p_full = st.apply_menu_layout(uid, "full")
+        check("Applying Full preset enables all 10 optional shortcuts",
+              p_full["menu_layout"] == "full" and len(p_full["menu_buttons"]) == 10)
+
+        # Toggle off all optional shortcuts via set_user_preferences -> core buttons still present!
+        st.set_user_preferences(uid, menu_buttons=[], menu_layout="custom")
+        rk_empty = bot_mod.build_main_menu(st, uid)
+        rk_labels = [b.text for row in rk_empty.keyboard for b in row]
+        check("build_main_menu returns ReplyKeyboardMarkup and always preserves core Auto/Stop/Settings buttons",
+              isinstance(rk_empty, ReplyKeyboardMarkup)
+              and rk_labels == ["🤖 Auto Trade", "🛑 Stop", "⚙️ Settings"],
+              str(rk_labels))
+
+        st.apply_menu_layout(uid, "compact")
+        rk_compact = bot_mod.build_main_menu(st, uid)
+        rk_compact_labels = [b.text for row in rk_compact.keyboard for b in row]
+        check("build_main_menu reflects user's saved Compact layout + core row",
+              rk_compact_labels == ["📊 Markets", "💰 Balance", "🤖 Auto Trade", "🛑 Stop", "⚙️ Settings"],
+              str(rk_compact_labels))
+
+        # --- D. Quick-size persistence & rendering in trade / auto keyboards ---
+        ust = st.for_user(uid)
+        client = TrueMarketsClient(None)
+        eng = Engine(client, ust, dry_run_default=True)
+        eng.set_limit("max_order", D("500"))
+        st.set_quick_sizes(uid, [D("15"), D("40"), D("120"), D("300")])
+
+        # Re-open store to confirm SQLite persistence across restarts
+        st.close()
+        st = Store(tmp_db.name)
+        ust = st.for_user(uid)
+        eng = Engine(client, ust, dry_run_default=True)
+
+        check("Custom quick sizes persist across SQLite reopen",
+              eng.quick_sizes() == [D("15"), D("40"), D("120"), D("300")],
+              str(eng.quick_sizes()))
+
+        sym_kb = bot_mod.symbol_keyboard("NVDAC", eng)
+        sym_cbs = [b.callback_data for row in sym_kb.inline_keyboard for b in row]
+        check("symbol_keyboard uses user's custom quick sizes",
+              all(f"b:NVDAC:{x}" in sym_cbs for x in ("15", "40", "120", "300")),
+              str(sym_cbs))
+
+        auto_sz_kb = bot_mod.auto_size_keyboard("NVDAC", eng)
+        auto_sz_cbs = [b.callback_data for row in auto_sz_kb.inline_keyboard for b in row]
+        check("auto_size_keyboard uses user's custom quick sizes",
+              all(f"as:NVDAC:{x}" in auto_sz_cbs for x in ("15", "40", "120", "300")),
+              str(auto_sz_cbs))
+
+        arot_sz_kb = bot_mod.arot_size_keyboard(eng)
+        arot_sz_cbs = [b.callback_data for row in arot_sz_kb.inline_keyboard for b in row]
+        check("arot_size_keyboard uses user's custom quick sizes",
+              all(f"arot:s:{x}" in arot_sz_cbs for x in ("15", "40", "120", "300")),
+              str(arot_sz_cbs))
+
+        # Lower max_order to $50 -> only $15 and $40 shown
+        eng.set_limit("max_order", D("50"))
+        sym_kb_capped = bot_mod.symbol_keyboard("NVDAC", eng)
+        sym_cbs_capped = [b.callback_data for row in sym_kb_capped.inline_keyboard for b in row]
+        check("symbol_keyboard filters custom quick sizes against max_order cap",
+              "b:NVDAC:15" in sym_cbs_capped and "b:NVDAC:40" in sym_cbs_capped and "b:NVDAC:120" not in sym_cbs_capped,
+              str(sym_cbs_capped))
+
+        # Verify engine.set_limit enforces $30,000 daily volume cap
+        vol_blocked = False
+        try:
+            eng.set_limit("max_vol", D("30001"))
+        except TradeError:
+            vol_blocked = True
+        check("engine.set_limit blocks daily volume above $30,000", vol_blocked)
+
+        # Verify auto_rotate_top_n persistence & Auto Trade label
+        eng.set_auto_rotate_top_n(5)
+        auto_mkt_kb = bot_mod.auto_market_keyboard(eng)
+        auto_mkt_texts = [b.text for row in auto_mkt_kb.inline_keyboard for b in row]
+        check("Auto-Rotate top_n persists and updates Auto Trade button label",
+              eng.auto_rotate_top_n() == 5 and any("Top 5 Active Pairs" in t for t in auto_mkt_texts),
+              str(auto_mkt_texts[:4]))
+
+        # --- E. Settings Hub views, callbacks, text input & keyboard refresh ---
+        main_txt, main_kb = bot_mod.settings_main_view(st, uid, eng, owner=False)
+        main_cbs = [b.callback_data for row in main_kb.inline_keyboard for b in row]
+        check("settings_main_view links all 5 sub-screens",
+              all(c in main_cbs for c in ("set:buttons", "set:trading", "set:limits", "set:alerts", "set:account"))
+              and "Settings Hub" in main_txt,
+              str(main_cbs))
+
+        for name, view in [
+            ("buttons", bot_mod.settings_buttons_view(st, uid, eng)),
+            ("menu_kb", bot_mod.settings_menu_kb_view(st, uid)),
+            ("quick_sizes", bot_mod.settings_quick_sizes_view(st, uid, eng)),
+            ("trading", bot_mod.settings_trading_view(st, uid, eng)),
+            ("limits", bot_mod.settings_limits_view(eng)),
+            ("limit_edit", bot_mod.settings_limit_edit_view(eng, "max_vol")),
+            ("alerts", bot_mod.settings_alerts_view(st, uid)),
+            ("account", bot_mod.settings_account_view(st, uid, eng, owner=False)),
+        ]:
+            v_cbs = [b.callback_data for row in view[1].inline_keyboard for b in row]
+            check(f"Settings sub-screen '{name}' includes Back to Settings navigation",
+                  "set:main" in v_cbs, str(v_cbs))
+
+        # Test handle_settings_text for custom quick sizes and custom limits
+        sent_texts: list[str] = []
+        sent_chat_kbs: list = []
+
+        class _FakeMsg:
+            def __init__(self, text: str = ""):
+                self.text = text
+            async def reply_text(self, text, reply_markup=None, parse_mode=None):
+                sent_texts.append(text)
+
+        class _FakeChat:
+            id = uid
+            async def send_message(self, text, reply_markup=None, parse_mode=None):
+                sent_chat_kbs.append((text, reply_markup))
+
+        fake_app = _NS(bot_data={"store": st, "owner_engine": eng, "engines": {uid: eng}})
+        fake_ctx = _NS(application=fake_app, user_data={"awaiting_settings_input": "quick_sizes"})
+        fake_upd = _NS(
+            callback_query=None,
+            effective_user=_NS(id=uid, username="tester", first_name="Test"),
+            effective_chat=_FakeChat(),
+            effective_message=_FakeMsg("12, 35, 90, 220"),
+        )
+        handled = await bot_mod.handle_settings_text(fake_upd, fake_ctx)
+        check("handle_settings_text parses & saves valid custom quick sizes",
+              handled is True and eng.quick_sizes() == [D("12"), D("35"), D("90"), D("220")]
+              and "awaiting_settings_input" not in fake_ctx.user_data,
+              str(eng.quick_sizes()))
+
+        # Invalid quick sizes rejected and keeps awaiting state
+        fake_ctx.user_data["awaiting_settings_input"] = "quick_sizes"
+        fake_upd.effective_message = _FakeMsg("10, 20")
+        handled_bad = await bot_mod.handle_settings_text(fake_upd, fake_ctx)
+        check("handle_settings_text rejects invalid quick sizes and keeps prompt open",
+              handled_bad is True and fake_ctx.user_data.get("awaiting_settings_input") == "quick_sizes"
+              and eng.quick_sizes() == [D("12"), D("35"), D("90"), D("220")])
+
+        # Custom limit entry via handle_settings_text
+        fake_ctx.user_data["awaiting_settings_input"] = "limit:max_order"
+        fake_upd.effective_message = _FakeMsg("175")
+        handled_lim = await bot_mod.handle_settings_text(fake_upd, fake_ctx)
+        check("handle_settings_text updates custom limit cleanly",
+              handled_lim is True and eng.limits()["max_order"] == D("175"))
+
+        # Callback toggle immediately refreshes Telegram ReplyKeyboardMarkup
+        edited_texts: list[str] = []
+        class _FakeCQ:
+            def __init__(self, data: str):
+                self.data = data
+            async def answer(self, *a, **kw):
+                pass
+            async def edit_message_text(self, text, reply_markup=None, parse_mode=None):
+                edited_texts.append(text)
+
+        st.set_setting("owner_id", str(uid))
+        cb_upd = _NS(
+            callback_query=_FakeCQ("set:menu:tog:referral"),
+            effective_user=_NS(id=uid, username="tester", first_name="Test"),
+            effective_chat=_FakeChat(),
+            effective_message=_FakeMsg(),
+        )
+        await bot_mod.on_callback(cb_upd, _NS(application=fake_app, user_data={}))
+        check("Toggling a menu button in Settings immediately refreshes Telegram ReplyKeyboardMarkup",
+              len(sent_chat_kbs) == 1 and isinstance(sent_chat_kbs[0][1], ReplyKeyboardMarkup)
+              and "referral" in st.get_menu_buttons(uid),
+              str(st.get_menu_buttons(uid)))
+
+        # Mode switch to Live without API key keeps mode in dry-run (safety gate preserved)
+        edited_texts.clear()
+        cb_live = _NS(
+            callback_query=_FakeCQ("set:mode:live"),
+            effective_user=_NS(id=uid, username="tester", first_name="Test"),
+            effective_chat=_FakeChat(),
+            effective_message=_FakeMsg(),
+        )
+        await bot_mod.on_callback(cb_live, _NS(application=fake_app, user_data={}))
+        check("Settings Live Mode toggle enforces API key & safety gate (never bypasses dry-run)",
+              eng.is_dry is True and any("API key" in t for t in edited_texts),
+              str(edited_texts))
+
+        # Main inline menu & COMMANDS registration
+        mm_cbs = [b.callback_data for row in bot_mod.main_menu(eng, owner=False, admin=False).inline_keyboard for b in row]
+        check("main_menu includes ⚙️ Settings button and /settings is in bot.COMMANDS",
+              "set:main" in mm_cbs and "settings" in bot_mod.COMMANDS)
+
+        await client.close()
+        st.close()
+    finally:
+        for ext in ("", "-wal", "-shm"):
+            try:
+                os.unlink(tmp_db.name + ext)
+            except FileNotFoundError:
+                pass
+
+
 async def main() -> int:
     test_rules()
     client = TrueMarketsClient(None)
@@ -3443,6 +3733,7 @@ async def main() -> int:
     await test_withdraw_feature()
     await test_leaderboard_rotation_alerts_presets()
     await test_markets_skew_execution_export()
+    await test_settings_hub_and_custom_buttons()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     print(f"\n==== {passed}/{len(RESULTS)} checks passed ====")
     for n, ok, d in RESULTS:

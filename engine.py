@@ -213,11 +213,34 @@ class Engine:
         return out
 
     def set_limit(self, name: str, value: Decimal) -> None:
-        if name not in DEFAULT_LIMITS:
-            raise TradeError("limit must be one of max_order, max_vol, max_loss")
-        if value <= 0:
-            raise TradeError("limit must be positive")
-        self.store.set_setting("limit_" + name, str(value))
+        try:
+            validated = rules.validate_limit_value(name, value)
+        except rules.RuleError as exc:
+            raise TradeError(str(exc)) from exc
+        self.store.set_setting("limit_" + name, str(validated))
+
+    def quick_sizes(self) -> list[Decimal]:
+        try:
+            uid = getattr(self.store, "user_id", "0")
+            if hasattr(self.store, "get_quick_sizes"):
+                if isinstance(self.store, Store):
+                    return self.store.get_quick_sizes(uid)
+                return self.store.get_quick_sizes()
+        except Exception:  # noqa: BLE001
+            pass
+        return list(rules.DEFAULT_QUICK_SIZES)
+
+    def auto_rotate_top_n(self) -> int:
+        try:
+            uid = getattr(self.store, "user_id", "0")
+            return int(self.store.get_user_preferences(uid).get("auto_rotate_top_n", 3))
+        except Exception:  # noqa: BLE001
+            return 3
+
+    def set_auto_rotate_top_n(self, top_n: int) -> int:
+        uid = getattr(self.store, "user_id", "0")
+        prefs = self.store.set_user_preferences(uid, auto_rotate_top_n=int(top_n))
+        return int(prefs.get("auto_rotate_top_n", 3))
 
     def auto_strategy(self) -> str:
         saved = (self.store.get_setting("auto_strategy") or "").strip().lower()

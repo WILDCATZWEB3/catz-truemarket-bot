@@ -5,6 +5,7 @@ import base64
 import csv
 import hashlib
 import io
+import json
 import re
 import secrets
 import sqlite3
@@ -261,6 +262,99 @@ CREATE INDEX IF NOT EXISTS idx_referrals_referrer ON referrals(referrer_user_id,
 
 
 
+MENU_CORE_BUTTONS: list[tuple[str, str]] = [
+    ("auto", "🤖 Auto Trade"),
+    ("stop", "🛑 Stop"),
+    ("settings", "⚙️ Settings"),
+]
+
+MENU_OPTIONAL_BUTTONS: list[tuple[str, str]] = [
+    ("markets", "📊 Markets"),
+    ("balance", "💰 Balance"),
+    ("stats", "📈 Stats"),
+    ("leaderboard", "🏆 Leaderboard"),
+    ("execution", "📈 Execution"),
+    ("referral", "🔗 Referral"),
+    ("withdraw", "💸 Withdraw"),
+    ("export", "📥 Export CSV"),
+    ("alerts", "🔔 Alerts"),
+    ("deposit", "💰 Deposit"),
+]
+
+MENU_OPTIONAL_KEYS: set[str] = {k for k, _ in MENU_OPTIONAL_BUTTONS}
+MENU_BUTTON_LABELS: dict[str, str] = {**dict(MENU_CORE_BUTTONS), **dict(MENU_OPTIONAL_BUTTONS)}
+
+MENU_LAYOUT_PRESETS: dict[str, list[str]] = {
+    "compact": ["markets", "balance"],
+    "trader": ["markets", "balance", "stats", "execution", "alerts", "withdraw"],
+    "full": [k for k, _ in MENU_OPTIONAL_BUTTONS],
+}
+
+DEFAULT_MENU_LAYOUT = "trader"
+DEFAULT_QUICK_SIZES: list[str] = ["25", "50", "100", "250"]
+DEFAULT_AUTO_ROTATE_TOP_N = 3
+VALID_AUTO_ROTATE_COUNTS = (2, 3, 5)
+
+
+def _normalize_menu_buttons(raw, layout: str | None = None) -> list[str]:
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except Exception:  # noqa: BLE001
+            parsed = None
+    elif isinstance(raw, (list, tuple)):
+        parsed = list(raw)
+    else:
+        parsed = None
+
+    if isinstance(parsed, list):
+        seen: set[str] = set()
+        out: list[str] = []
+        for item in parsed:
+            k = str(item or "").strip().lower()
+            if k in MENU_OPTIONAL_KEYS and k not in seen:
+                seen.add(k)
+                out.append(k)
+        # Preserve canonical display order
+        order = {k: i for i, (k, _) in enumerate(MENU_OPTIONAL_BUTTONS)}
+        out.sort(key=lambda k: order[k])
+        return out
+
+    lay = (layout or DEFAULT_MENU_LAYOUT).strip().lower()
+    return list(MENU_LAYOUT_PRESETS.get(lay, MENU_LAYOUT_PRESETS[DEFAULT_MENU_LAYOUT]))
+
+
+def _normalize_quick_sizes(raw) -> list[str]:
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except Exception:  # noqa: BLE001
+            parsed = None
+    elif isinstance(raw, (list, tuple)):
+        parsed = list(raw)
+    else:
+        parsed = None
+
+    if isinstance(parsed, list) and len(parsed) == 4:
+        cleaned: list[Decimal] = []
+        for x in parsed:
+            d = _dec(x, "0")
+            if d >= Decimal("1") and d <= Decimal("30000"):
+                cleaned.append(d)
+        if len(cleaned) == 4 and len(set(cleaned)) == 4:
+            cleaned.sort()
+            return [format(v.normalize(), "f") for v in cleaned]
+    return list(DEFAULT_QUICK_SIZES)
+
+
+def _normalize_rotate_top_n(val) -> int:
+    try:
+        n = int(val)
+    except Exception:  # noqa: BLE001
+        return DEFAULT_AUTO_ROTATE_TOP_N
+    return n if n in (2, 3, 4, 5) else DEFAULT_AUTO_ROTATE_TOP_N
+
+
 PREFERENCES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS user_preferences (
   user_id TEXT PRIMARY KEY,
@@ -270,6 +364,10 @@ CREATE TABLE IF NOT EXISTS user_preferences (
   recap_last_sent_day TEXT,
   active_preset TEXT,
   inventory_skew_enabled INTEGER NOT NULL DEFAULT 1,
+  menu_layout TEXT NOT NULL DEFAULT 'trader',
+  menu_buttons_json TEXT,
+  quick_sizes_json TEXT,
+  auto_rotate_top_n INTEGER NOT NULL DEFAULT 3,
   updated_at REAL NOT NULL
 );
 """
@@ -361,6 +459,14 @@ class Store:
         pref_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(user_preferences)").fetchall()}
         if "inventory_skew_enabled" not in pref_cols:
             self.conn.execute("ALTER TABLE user_preferences ADD COLUMN inventory_skew_enabled INTEGER NOT NULL DEFAULT 1")
+        if "menu_layout" not in pref_cols:
+            self.conn.execute("ALTER TABLE user_preferences ADD COLUMN menu_layout TEXT NOT NULL DEFAULT 'trader'")
+        if "menu_buttons_json" not in pref_cols:
+            self.conn.execute("ALTER TABLE user_preferences ADD COLUMN menu_buttons_json TEXT")
+        if "quick_sizes_json" not in pref_cols:
+            self.conn.execute("ALTER TABLE user_preferences ADD COLUMN quick_sizes_json TEXT")
+        if "auto_rotate_top_n" not in pref_cols:
+            self.conn.execute("ALTER TABLE user_preferences ADD COLUMN auto_rotate_top_n INTEGER NOT NULL DEFAULT 3")
 
     def close(self) -> None:
         with self._lock:
@@ -424,6 +530,19 @@ class Store:
         with self._lock:
             row = self.conn.execute("SELECT 1 FROM users WHERE user_id=?", (str(user_id),)).fetchone()
         return row is not None
+
+    def get_user_key_meta(self, user_id: int | str) -> dict | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT key_id, connected_at, updated_at FROM users WHERE user_id=?",
+                (str(user_id),)).fetchone()
+        if not row:
+            return None
+        return {
+            "key_id": str(row["key_id"]),
+            "connected_at": float(row["connected_at"] or 0.0),
+            "updated_at": float(row["updated_at"] or 0.0),
+        }
 
     def list_user_ids_with_keys(self) -> list[str]:
         with self._lock:
@@ -962,13 +1081,14 @@ class Store:
 
 
 
-    # ---------------- user preferences (leaderboard privacy, alerts, daily recap, presets) ----------------
+    # ---------------- user preferences (leaderboard privacy, alerts, daily recap, presets, custom buttons) ----------------
     def get_user_preferences(self, user_id: int | str) -> dict:
         uid = str(user_id)
         with self._lock:
             row = self.conn.execute(
                 "SELECT user_id, leaderboard_public, loop_alerts, daily_recap, recap_last_sent_day, "
-                "active_preset, inventory_skew_enabled, updated_at FROM user_preferences WHERE user_id=?",
+                "active_preset, inventory_skew_enabled, menu_layout, menu_buttons_json, quick_sizes_json, "
+                "auto_rotate_top_n, updated_at FROM user_preferences WHERE user_id=?",
                 (uid,)).fetchone()
         if not row:
             return {
@@ -979,9 +1099,19 @@ class Store:
                 "recap_last_sent_day": None,
                 "active_preset": None,
                 "inventory_skew_enabled": True,
+                "menu_layout": DEFAULT_MENU_LAYOUT,
+                "menu_buttons": list(MENU_LAYOUT_PRESETS[DEFAULT_MENU_LAYOUT]),
+                "quick_sizes": list(DEFAULT_QUICK_SIZES),
+                "auto_rotate_top_n": DEFAULT_AUTO_ROTATE_TOP_N,
                 "updated_at": 0.0,
             }
         skew_val = row["inventory_skew_enabled"]
+        layout = (row["menu_layout"] or DEFAULT_MENU_LAYOUT).strip().lower()
+        if layout not in (*MENU_LAYOUT_PRESETS.keys(), "custom"):
+            layout = DEFAULT_MENU_LAYOUT
+        menu_btns = _normalize_menu_buttons(row["menu_buttons_json"], layout=layout)
+        quick_sizes = _normalize_quick_sizes(row["quick_sizes_json"])
+        rot_n = _normalize_rotate_top_n(row["auto_rotate_top_n"])
         return {
             "user_id": uid,
             "leaderboard_public": bool(row["leaderboard_public"]),
@@ -990,6 +1120,10 @@ class Store:
             "recap_last_sent_day": row["recap_last_sent_day"],
             "active_preset": row["active_preset"],
             "inventory_skew_enabled": True if skew_val is None else bool(skew_val),
+            "menu_layout": layout,
+            "menu_buttons": menu_btns,
+            "quick_sizes": quick_sizes,
+            "auto_rotate_top_n": rot_n,
             "updated_at": float(row["updated_at"] or 0.0),
         }
 
@@ -1002,19 +1136,75 @@ class Store:
         last_day = fields["recap_last_sent_day"] if "recap_last_sent_day" in fields else cur["recap_last_sent_day"]
         preset = fields["active_preset"] if "active_preset" in fields else cur["active_preset"]
         inv_skew = int(bool(fields["inventory_skew_enabled"])) if "inventory_skew_enabled" in fields else int(cur["inventory_skew_enabled"])
+        layout = str(fields["menu_layout"]).strip().lower() if "menu_layout" in fields and fields["menu_layout"] else cur["menu_layout"]
+        if layout not in (*MENU_LAYOUT_PRESETS.keys(), "custom"):
+            layout = DEFAULT_MENU_LAYOUT
+        if "menu_buttons" in fields:
+            menu_btns = _normalize_menu_buttons(fields["menu_buttons"], layout=layout)
+        elif "menu_layout" in fields and layout in MENU_LAYOUT_PRESETS:
+            menu_btns = list(MENU_LAYOUT_PRESETS[layout])
+        else:
+            menu_btns = list(cur["menu_buttons"])
+        if "quick_sizes" in fields:
+            q_sizes = _normalize_quick_sizes(fields["quick_sizes"])
+        else:
+            q_sizes = list(cur["quick_sizes"])
+        rot_n = _normalize_rotate_top_n(fields["auto_rotate_top_n"]) if "auto_rotate_top_n" in fields else int(cur["auto_rotate_top_n"])
         now = time.time()
         with self._lock:
             self.conn.execute(
                 "INSERT INTO user_preferences(user_id, leaderboard_public, loop_alerts, daily_recap, "
-                "recap_last_sent_day, active_preset, inventory_skew_enabled, updated_at) VALUES(?,?,?,?,?,?,?,?) "
+                "recap_last_sent_day, active_preset, inventory_skew_enabled, menu_layout, menu_buttons_json, "
+                "quick_sizes_json, auto_rotate_top_n, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(user_id) DO UPDATE SET "
                 "leaderboard_public=excluded.leaderboard_public, loop_alerts=excluded.loop_alerts, "
                 "daily_recap=excluded.daily_recap, recap_last_sent_day=excluded.recap_last_sent_day, "
                 "active_preset=excluded.active_preset, inventory_skew_enabled=excluded.inventory_skew_enabled, "
+                "menu_layout=excluded.menu_layout, menu_buttons_json=excluded.menu_buttons_json, "
+                "quick_sizes_json=excluded.quick_sizes_json, auto_rotate_top_n=excluded.auto_rotate_top_n, "
                 "updated_at=excluded.updated_at",
-                (uid, lb_pub, loop_al, recap, last_day, preset, inv_skew, now))
+                (uid, lb_pub, loop_al, recap, last_day, preset, inv_skew, layout,
+                 json.dumps(menu_btns), json.dumps(q_sizes), rot_n, now))
             self.conn.commit()
         return self.get_user_preferences(uid)
+
+    def get_menu_buttons(self, user_id: int | str) -> list[str]:
+        return list(self.get_user_preferences(user_id)["menu_buttons"])
+
+    def toggle_menu_button(self, user_id: int | str, key: str) -> tuple[bool, dict]:
+        k = (key or "").strip().lower()
+        if k not in MENU_OPTIONAL_KEYS:
+            raise ValueError(f"Unknown menu button: {key!r}")
+        cur = list(self.get_menu_buttons(user_id))
+        if k in cur:
+            cur.remove(k)
+            enabled = False
+        else:
+            cur.append(k)
+            enabled = True
+        prefs = self.set_user_preferences(user_id, menu_buttons=cur, menu_layout="custom")
+        return enabled, prefs
+
+    def apply_menu_layout(self, user_id: int | str, layout: str) -> dict:
+        lay = (layout or DEFAULT_MENU_LAYOUT).strip().lower()
+        if lay == "default":
+            lay = DEFAULT_MENU_LAYOUT
+        if lay not in MENU_LAYOUT_PRESETS:
+            raise ValueError(f"Unknown menu layout: {layout!r}")
+        return self.set_user_preferences(user_id, menu_layout=lay, menu_buttons=list(MENU_LAYOUT_PRESETS[lay]))
+
+    def get_quick_sizes(self, user_id: int | str) -> list[Decimal]:
+        return [_dec(x) for x in self.get_user_preferences(user_id)["quick_sizes"]]
+
+    def set_quick_sizes(self, user_id: int | str, sizes: list[Decimal] | list[str]) -> dict:
+        norm = [format(_dec(s).normalize(), "f") for s in sizes]
+        return self.set_user_preferences(user_id, quick_sizes=norm)
+
+    def get_auto_rotate_top_n(self, user_id: int | str) -> int:
+        return int(self.get_user_preferences(user_id)["auto_rotate_top_n"])
+
+    def set_auto_rotate_top_n(self, user_id: int | str, top_n: int) -> dict:
+        return self.set_user_preferences(user_id, auto_rotate_top_n=_normalize_rotate_top_n(top_n))
 
     def list_recap_targets(self, day_str: str) -> list[dict]:
         """Return users with a saved notify_chat_id who have daily_recap enabled and haven't been sent today's recap."""
@@ -1391,6 +1581,27 @@ class UserStore:
 
     def set_user_preferences(self, user_id: int | str | None = None, **fields) -> dict:
         return self._store.set_user_preferences(self.user_id if user_id is None else user_id, **fields)
+
+    def get_menu_buttons(self) -> list[str]:
+        return self._store.get_menu_buttons(self.user_id)
+
+    def toggle_menu_button(self, key: str) -> tuple[bool, dict]:
+        return self._store.toggle_menu_button(self.user_id, key)
+
+    def apply_menu_layout(self, layout: str) -> dict:
+        return self._store.apply_menu_layout(self.user_id, layout)
+
+    def get_quick_sizes(self) -> list[Decimal]:
+        return self._store.get_quick_sizes(self.user_id)
+
+    def set_quick_sizes(self, sizes: list[Decimal] | list[str]) -> dict:
+        return self._store.set_quick_sizes(self.user_id, sizes)
+
+    def get_auto_rotate_top_n(self) -> int:
+        return self._store.get_auto_rotate_top_n(self.user_id)
+
+    def set_auto_rotate_top_n(self, top_n: int) -> dict:
+        return self._store.set_auto_rotate_top_n(self.user_id, top_n)
 
     def upsert_auto_loop(self, symbol: str, mode: str, usd_per_trade: str, delay_sec: float,
                          max_cycles: int = 0, cycles_done: int = 0, strategy: str = "maker",

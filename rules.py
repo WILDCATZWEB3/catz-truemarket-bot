@@ -285,3 +285,69 @@ def skewed_maker_price(
             elif bias == "heavy_base" and skew.get("sell_tighten"):
                 eff_ticks = 0
     return maker_price(side_l, bid, ask, ref, spread_ticks=eff_ticks)
+
+
+MAX_DAILY_VOLUME_CAP = D("30000")
+DEFAULT_QUICK_SIZES: tuple[Decimal, ...] = (D("25"), D("50"), D("100"), D("250"))
+QUICK_SIZE_PRESETS: dict[str, tuple[Decimal, ...]] = {
+    "micro": (D("10"), D("25"), D("50"), D("100")),
+    "standard": (D("25"), D("50"), D("100"), D("250")),
+    "pro": (D("100"), D("250"), D("500"), D("1000")),
+}
+
+
+def validate_limit_value(name: str, value: Decimal) -> Decimal:
+    """Validate a trading/risk limit name and USD value."""
+    n = (name or "").strip().lower()
+    if n not in ("max_order", "max_vol", "max_loss"):
+        raise RuleError("limit must be one of max_order, max_vol, max_loss")
+    v = D(value)
+    if not v.is_finite() or v <= 0:
+        raise RuleError("limit must be positive")
+    if n == "max_order" and v < MIN_NOTIONAL:
+        raise RuleError(f"Max order limit must be at least ${fmt(MIN_NOTIONAL)}.")
+    if n == "max_vol" and v > MAX_DAILY_VOLUME_CAP:
+        raise RuleError(f"Daily volume limit cannot exceed ${fmt(MAX_DAILY_VOLUME_CAP)}.")
+    return v
+
+
+def parse_quick_sizes(
+    raw,
+    *,
+    min_usd: Decimal = MIN_NOTIONAL,
+    max_usd: Decimal = MAX_DAILY_VOLUME_CAP,
+    exact_count: int = 4,
+) -> list[Decimal]:
+    """Parse and validate custom quick order-size USD amounts (e.g. '15, 40, 120, 300')."""
+    if isinstance(raw, str):
+        tokens = [t.strip().lstrip("$") for t in raw.replace(";", ",").replace("|", ",").replace(" ", ",").split(",") if t.strip()]
+    elif isinstance(raw, (list, tuple)):
+        tokens = [str(t).strip().lstrip("$") for t in raw if str(t).strip()]
+    else:
+        raise RuleError("Please enter 4 USD amounts separated by commas, e.g. 15, 40, 120, 300.")
+
+    if len(tokens) != exact_count:
+        raise RuleError(f"Please provide exactly {exact_count} USD amounts (e.g. 15, 40, 120, 300).")
+
+    lo = D(min_usd)
+    hi = D(max_usd)
+    out: list[Decimal] = []
+    seen: set[Decimal] = set()
+    for tok in tokens:
+        try:
+            val = D(tok)
+        except Exception as exc:
+            raise RuleError(f"Invalid USD amount: {tok!r}") from exc
+        if not val.is_finite() or val <= 0:
+            raise RuleError(f"Amount must be positive: {tok!r}")
+        if val < lo:
+            raise RuleError(f"Each quick size must be at least ${fmt(lo)} (got ${fmt(val)}).")
+        if val > hi:
+            raise RuleError(f"Each quick size cannot exceed ${fmt(hi)} (got ${fmt(val)}).")
+        norm = val.quantize(D("0.01")) if val != val.to_integral_value() else val.to_integral_value()
+        if norm in seen:
+            raise RuleError(f"Duplicate quick size amount: ${fmt(norm)}. Please use {exact_count} distinct amounts.")
+        seen.add(norm)
+        out.append(norm)
+    out.sort()
+    return out
