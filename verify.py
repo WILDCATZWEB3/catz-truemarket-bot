@@ -3904,8 +3904,14 @@ async def test_audit_regressions() -> None:
             async def edit_message_text(self, text, **kw):
                 self.edits.append((text, kw))
         class DummyApp:
-            def __init__(self, store_obj, owner_eng):
-                self.bot_data = {"store": store_obj, "owner_engine": owner_eng, "engines": {77001: owner_eng}}
+            def __init__(self, store_obj, owner_eng, shared_cl):
+                self.bot = None
+                self.bot_data = {
+                    "store": store_obj,
+                    "owner_engine": owner_eng,
+                    "shared_client": shared_cl,
+                    "engines": {77001: owner_eng},
+                }
         class DummyCtx:
             def __init__(self, app):
                 self.application = app
@@ -3918,13 +3924,13 @@ async def test_audit_regressions() -> None:
                 self.effective_message = DummyMsg(text)
                 self.callback_query = DummyQuery(cb_data, self.effective_message) if cb_data is not None else None
 
-        app = DummyApp(st, eng)
+        app = DummyApp(st, eng, cl)
         ctx = DummyCtx(app)
         upd_recap = DummyUpdate(77001, cb_data="set:alerts:recap_now")
         await bot_mod.on_callback(upd_recap, ctx)
         recap_out = upd_recap.callback_query.edits[-1][0] if upd_recap.callback_query.edits else ""
         check("set:alerts:recap_now renders daily recap without NameError",
-              "Daily Recap" in recap_out or "Recap" in recap_out, recap_out[:80])
+              "Daily Recap" in recap_out or "Recap" in recap_out, recap_out.splitlines()[0] if recap_out else "")
 
         # 6. lock callback rejects non-owner when owner_id is already set
         saved_allowed = os.environ.pop("ALLOWED_TELEGRAM_USER_IDS", None)
