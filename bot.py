@@ -2611,6 +2611,24 @@ async def send_daily_recaps(application: Application, now: float | None = None, 
 
 
 
+
+def _start_thread_stack_watchdog() -> None:
+    """Daemon thread: if the asyncio loop is blocked, still log the main-thread stack."""
+    import sys
+    import traceback
+
+    def _watch() -> None:
+        main_id = threading.main_thread().ident
+        while True:
+            time.sleep(20)
+            frame = sys._current_frames().get(main_id)
+            stack = "".join(traceback.format_stack(frame)) if frame is not None else "<no main frame>"
+            log.info("thread watchdog main stack:\n%s", stack[-2500:])
+
+    t = threading.Thread(target=_watch, name="stack-watchdog", daemon=True)
+    t.start()
+
+
 async def _loop_heartbeat(application: Application) -> None:
     """Log periodically so a frozen event loop is visible in host logs."""
     try:
@@ -4063,6 +4081,7 @@ def build_app(token: str, engine: Engine, store: Store) -> Application:
             log.warning("telegram identity check failed: %s", type(exc).__name__)
         application.bot_data["loop_heartbeat_task"] = asyncio.create_task(
             _loop_heartbeat(application), name="loop-heartbeat")
+        _start_thread_stack_watchdog()
         log.info("bot ready in %s mode (public=%s, strategy=%s)",
                  engine.mode, is_public_mode(), engine.auto_strategy())
 
