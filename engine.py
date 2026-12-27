@@ -532,7 +532,200 @@ class Engine:
         return await asyncio.to_thread(self._apply_live_fill_sync, remote, trades_by_order)
 
     def _apply_live_fill_sync(self, remote: list, trades_by_order: dict[str, list[dict]]) -> bool:
-        """Apply fetched exchange fills to local storage. Runs in a worker thread."""
+        """Apply fetched exchange fills to local storage. Runs in a worker thread.
+
+        Batched: reads the user's orders once, works out every insert/update in memory, then
+        writes them in a single transaction. The old per-order path made 3-5 cross-region
+        round-trips (and commits) per order while holding the Store lock, which took ~18 minutes
+        for ~1000 orders on Frankfurt -> Oregon Postgres and blocked Telegram commands.
+        Falls back to the per-order path if anything unexpected happens.
+        """
+        if not all(callable(getattr(self.store, n, None)) for n in
+                   ("list_orders_for_sync", "order_owners", "insert_orders_bulk", "update_orders_bulk")):
+            return self._apply_live_fill_sync_rowwise(remote, trades_by_order)
+        try:
+            return self._apply_live_fill_sync_batched(remote, trades_by_order)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("batched live fill sync failed (%s); falling back to per-order sync", exc)
+            return self._apply_live_fill_sync_rowwise(remote, trades_by_order)
+
+    @staticmethod
+    def _sync_fields_unchanged(before: dict, fields: dict) -> bool:
+        """True if writing `fields` would leave the stored row exactly as it is.
+
+        updated_at counts too: rows whose timestamp is re-stamped with now() on every sync are
+        therefore still written, exactly as the per-order path did.
+        """
+        for k, v in fields.items():
+            cur = before.get(k)
+            if k == "updated_at":
+                try:
+                    if cur is None or float(cur) != float(v):
+                        return False
+                except (TypeError, ValueError):
+                    return False
+                continue
+            if cur is None or v is None:
+                if cur is not None or v is not None:
+                    return False
+            elif str(cur) != str(v):
+                return False
+        return True
+
+    def _sync_lookup(self, rows_by_id: dict[str, dict], rows: list[dict], oid: str) -> dict | None:
+        """In-memory equivalent of Store.get_order(oid) (exact id, or a unique prefix match)."""
+        exact = rows_by_id.get(oid)
+        if exact is not None and len(rows) == 1:
+            return exact
+        prefix = str(oid)
+        matches = [r for r in rows if r["id"] == oid or str(r["id"]).startswith(prefix)]
+        if len(matches) == 1:
+            return matches[0]
+        for r in matches:
+            if r["id"] == oid:
+                return r
+        return None
+
+    def _apply_live_fill_sync_batched(self, remote: list, trades_by_order: dict[str, list[dict]]) -> bool:
+        t0 = time.monotonic()
+        rows = self.store.list_orders_for_sync()
+        rows_by_id = {r["id"]: r for r in rows}
+        backend = getattr(self.store, "backend", None) or getattr(getattr(self.store, "_store", None), "backend", "sqlite")
+
+        # Parse remote orders once.
+        parsed: list[tuple[str, dict, Decimal, str]] = []
+        for d in remote:
+            oid = d.get("order_id") or d.get("id")
+            if not oid:
+                continue
+            try:
+                filled = D(str(d.get("executed_qty") or 0))
+            except Exception:  # noqa: BLE001
+                continue
+            parsed.append((oid, d, filled, d.get("status") or "pending"))
+
+        # Decide which missing orders need inserting (filled ones only), like the per-order path.
+        candidates: dict[str, tuple[str, dict, Decimal, str]] = {}
+        for oid, d, filled, status in parsed:
+            if filled > 0 and oid not in candidates and self._sync_lookup(rows_by_id, rows, oid) is None:
+                candidates[oid] = (oid, d, filled, status)
+        inserted = 0
+        if candidates:
+            owners = self.store.order_owners(list(candidates))
+            bulk: list[dict] = []
+            slow: list[str] = []
+            uid = getattr(self.store, "user_id", None)
+            for oid in candidates:
+                owner = owners.get(str(oid))
+                if owner is None or (uid is not None and owner == str(uid)) or (uid is None):
+                    # Not stored anywhere (or stored for this same user but not matched above,
+                    # which cannot happen for exact ids): plain insert.
+                    if owner is None:
+                        _, d, filled, status = candidates[oid]
+                        bulk.append(dict(id=oid, mode="live",
+                                         symbol=str(d.get("asset_symbol") or "?").upper(),
+                                         side=d.get("side", "?"), type=d.get("type", "limit"),
+                                         price=d.get("price"), qty=str(d.get("qty") or filled),
+                                         status=status, source="exchange"))
+                    else:
+                        slow.append(oid)
+                else:
+                    slow.append(oid)  # owned by another Telegram user: insert_order decides adoption
+            if bulk:
+                try:
+                    self.store.insert_orders_bulk(bulk)
+                    inserted += len(bulk)
+                except Exception as exc:  # noqa: BLE001  (e.g. a concurrent insert of the same id)
+                    log.info("live fill sync: bulk insert fell back to per-row inserts: %s", exc)
+                    slow.extend(r["id"] for r in bulk)
+            for oid in slow:
+                _, d, filled, status = candidates[oid]
+                try:
+                    self.store.insert_order(id=oid, mode="live",
+                                            symbol=str(d.get("asset_symbol") or "?").upper(),
+                                            side=d.get("side", "?"), type=d.get("type", "limit"),
+                                            price=d.get("price"), qty=str(d.get("qty") or filled),
+                                            status=status, source="exchange")
+                except sqlite3.IntegrityError as exc:
+                    log.warning("live fill sync: could not record order %s: %s", oid, exc)
+                inserted += 1
+            rows = self.store.list_orders_for_sync()
+            rows_by_id = {r["id"]: r for r in rows}
+        before_by_id = {k: dict(v) for k, v in rows_by_id.items()}
+
+        # Work out updates in memory, in the same order as the per-order path.
+        pending: dict[str, dict] = {}  # exact row id -> final column values
+        for oid, d, filled, status in parsed:
+            local = self._sync_lookup(rows_by_id, rows, oid)
+            if local is None:
+                continue
+            fields: dict = {"status": status if status != "initialized" else "pending",
+                            "filled_qty": fmt(filled)}
+            avg = d.get("executed_vwap")
+            if avg not in (None, "", "0", 0) and D(str(avg)) > 0:
+                fields["avg_price"] = str(avg)
+            if d.get("fee") not in (None, ""):
+                fields["fee"] = str(d.get("fee"))
+            if status == "active" and local.get("type") == "limit":
+                fields["note"] = "rested"
+            reports = trades_by_order.get(str(oid))
+            if filled > 0 and reports:
+                maker_n = taker_n = pts = D(0)
+                for t in reports:
+                    n = D(str(t.get("trade_qty") or 0)) * D(str(t.get("trade_price") or 0))
+                    liq_t = "maker" if str(t.get("liq_flag") or "").upper() in ("MAKER", "SETTER") else "taker"
+                    if liq_t == "maker":
+                        maker_n += n
+                    else:
+                        taker_n += n
+                    pts += arena_points(local.get("symbol", ""), n, liq_t)
+                fields["maker_notional"] = fmt(maker_n)
+                fields["liquidity"] = "maker" if taker_n == 0 else ("taker" if maker_n == 0 else "mixed")
+                fields["points"] = fmt(pts)
+            else:
+                if filled > 0 and not local.get("liquidity"):
+                    fields["liquidity"] = "taker"
+                if filled > 0:
+                    px = D(str(fields.get("avg_price") or local.get("avg_price") or local.get("price") or 0))
+                    liq = fields.get("liquidity") or local.get("liquidity") or "taker"
+                    if liq == "mixed" and local.get("points"):
+                        pass
+                    else:
+                        fields["points"] = fmt(arena_points(local.get("symbol", ""), filled * px, "maker" if liq == "maker" else "taker"))
+            ts = _parse_ts(d.get("updated_at"))
+            # update_order() stamps updated_at=now; set_updated_at() then restores the exchange time.
+            fields["updated_at"] = time.time()
+            if ts is not None and filled > 0:
+                fields["updated_at"] = ts
+            # update_order()/set_updated_at() match the exact id only.
+            target = rows_by_id.get(oid)
+            if target is None:
+                continue
+            target.update(fields)
+            pending[oid] = {**pending.get(oid, {}), **fields}
+
+        updates: list[tuple[str, dict]] = []
+        skipped = 0
+        for oid, fields in pending.items():
+            before = before_by_id.get(oid)
+            if before is not None and self._sync_fields_unchanged(before, fields):
+                skipped += 1
+                continue
+            updates.append((oid, fields))
+        self.store.update_orders_bulk(updates)
+
+        rows_f = self.store.filled_orders_chrono("live")
+        vol = sum((D(o["filled_qty"]) * D(o["avg_price"] or o["price"] or 0) for o in rows_f), D(0))
+        pts = sum((D(o["points"]) for o in rows_f if o["points"]), D(0))
+        log.info("live fill sync: %d filled orders, volume $%.2f, est Arena points %.1f (trade reports for %d orders)",
+                 len(rows_f), vol, pts, len(trades_by_order))
+        log.info("live fill sync took %.2fs (%d exchange orders, %d inserted, %d updated, batched, %s)",
+                 time.monotonic() - t0, len(parsed), inserted, len(updates), backend)
+        log.debug("live fill sync: %d unchanged orders skipped", skipped)
+        return True
+
+    def _apply_live_fill_sync_rowwise(self, remote: list, trades_by_order: dict[str, list[dict]]) -> bool:
+        """Original one-order-at-a-time sync, kept as a fallback if the batched path fails."""
         for d in remote:
             oid = d.get("order_id") or d.get("id")
             if not oid:
@@ -603,6 +796,7 @@ class Engine:
         log.info("live fill sync: %d filled orders, volume $%.2f, est Arena points %.1f (trade reports for %d orders)",
                  len(rows), vol, pts, len(trades_by_order))
         return True
+
 
 
     # ---------------- safety ----------------

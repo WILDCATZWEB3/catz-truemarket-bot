@@ -4197,6 +4197,181 @@ def test_postgres_adapter() -> None:
             dst.close()
 
 
+
+async def test_batched_live_fill_sync() -> None:
+    print("\n== Batched live fill sync (SQLite + PostgreSQL) ==")
+    import bot
+
+    class FakeClient:
+        has_key = True
+
+        def __init__(self, orders, reports=None):
+            self.orders, self.reports = orders, reports or []
+
+        async def list_all_orders(self, venue="cefi", max_pages=50):
+            return [dict(o) for o in self.orders]
+
+        async def list_cefi_trade_reports(self, max_pages=100):
+            return [dict(t) for t in self.reports]
+
+    syms = ["QQQ", "SPY", "MSTR", "HOODC", "AAPLC"]
+    remote = []
+    for i in range(300):
+        k = i % 10
+        filled = "0" if k == 0 else ("0.5" if k == 1 else "1.25")
+        status = "canceled" if k == 0 else ("active" if k == 1 else "complete")
+        d = {"order_id": f"b-{i:04d}", "asset_symbol": syms[i % 5].lower(), "side": "buy" if i % 2 else "sell",
+             "type": "limit" if i % 3 else "market", "price": f"{100 + i % 50}.25", "qty": "1.25",
+             "executed_qty": filled, "status": status}
+        if i % 4:
+            d["executed_vwap"] = f"{100 + i % 50}.30"
+        if i % 5:
+            d["fee"] = "0.01"
+        if i % 6:
+            d["updated_at"] = f"2026-12-{(i % 27) + 1:02d}T10:{i % 60:02d}:00Z"
+        remote.append(d)
+    reports = []
+    for i, d in enumerate(remote):
+        if i % 3 == 0 and float(d["executed_qty"]) > 0:
+            reports.append({"external_id": d["order_id"], "match_id": f"m{i}a", "trade_qty": "0.25",
+                            "trade_price": "101.5", "liq_flag": "SETTER"})
+            if i % 2 == 0:
+                reports.append({"external_id": d["order_id"], "match_id": f"m{i}b", "trade_qty": "1.0",
+                                "trade_price": "101.5", "liq_flag": "TAKER"})
+
+    class Counter:
+        def __init__(self, conn):
+            self._c = conn
+            self.n = 0
+            self.commits = 0
+
+        def execute(self, *a, **k):
+            self.n += 1
+            return self._c.execute(*a, **k)
+
+        def commit(self):
+            self.commits += 1
+            return self._c.commit()
+
+        def __getattr__(self, k):
+            return getattr(self._c, k)
+
+    def snapshot(store):
+        out = []
+        for r in store.conn.execute("SELECT * FROM orders ORDER BY id").fetchall():
+            d = dict(r)
+            d.pop("created_at", None)
+            out.append(d)
+        return out
+
+    def same_rows(a, b, tb, ta):
+        if len(a) != len(b):
+            return False, f"row counts {len(a)} vs {len(b)}"
+        for x, y in zip(a, b):
+            for k in set(x) | set(y):
+                xv, yv = x.get(k), y.get(k)
+                if k == "updated_at" and xv is not None and yv is not None:
+                    # rows re-stamped with now() differ by milliseconds between the two runs
+                    if tb - 1 <= float(xv) <= ta + 1 and tb - 1 <= float(yv) <= ta + 1:
+                        continue
+                    if abs(float(xv) - float(yv)) > 1e-6:
+                        return False, f"{x['id']} updated_at {xv} vs {yv}"
+                    continue
+                if xv != yv:
+                    return False, f"{x['id']} {k}: {xv!r} vs {yv!r}"
+        return True, ""
+
+    async def exercise(mk_store, label):
+        uid = "555"
+        results = {}
+        for path in ("rowwise", "batched"):
+            st = mk_store(label + "_" + path)
+            us = st.for_user(uid)
+            for d in remote[:90:3]:
+                us.insert_order(id=d["order_id"], mode="live", symbol=d["asset_symbol"].upper(), side=d["side"],
+                                type=d["type"], price=d["price"], qty=d["qty"], status="active", source="auto")
+            eng = Engine(FakeClient(remote, reports), us, dry_run_default=False)
+            eng.mode = "live"
+            if path == "rowwise":
+                eng._apply_live_fill_sync = eng._apply_live_fill_sync_rowwise
+            tb = time.time()
+            ok1 = await eng.sync_live_fills()
+            changed = [dict(o) for o in remote]
+            for d in changed[1:300:10]:
+                d["executed_qty"] = "1.25"
+                d["status"] = "complete"
+            changed.append({"order_id": "b-new", "asset_symbol": "QQQ", "side": "buy", "type": "limit", "price": "5",
+                            "qty": "2", "executed_qty": "2", "status": "complete",
+                            "updated_at": "2026-12-20T00:00:00Z"})
+            eng.client.orders = changed
+            ok2 = await eng.sync_live_fills()
+            counter = Counter(st.conn)
+            st.conn = counter
+            ok3 = await eng.sync_live_fills()
+            st.conn = counter._c
+            ta = time.time()
+            vol = await bot.volume_text(eng)
+            results[path] = {
+                "rows": snapshot(st), "ok": (ok1, ok2, ok3), "stmts": counter.n, "commits": counter.commits,
+                "perf": us.performance_stats("live", "all"), "tele": us.execution_telemetry("live", "all"),
+                "export": us.export_trade_counts(), "vol": vol, "tb": tb, "ta": ta,
+            }
+            st.close()
+        a, b = results["rowwise"], results["batched"]
+        tb, ta = min(a["tb"], b["tb"]), max(a["ta"], b["ta"])
+        same, why = same_rows(a["rows"], b["rows"], tb, ta)
+        check(f"{label}: batched sync stores exactly the same order rows as the per-order sync", same, why)
+        check(f"{label}: batched sync succeeds on every pass", all(b["ok"]), str(b["ok"]))
+        check(f"{label}: performance stats identical (volume, maker/taker, Arena points, P&L)",
+              a["perf"] == b["perf"], f"{a['perf'].get('volume')} vs {b['perf'].get('volume')}")
+        check(f"{label}: execution telemetry and export counts identical",
+              a["tele"] == b["tele"] and a["export"] == b["export"])
+        check(f"{label}: /volume text identical after batched sync", a["vol"] == b["vol"] and "Total Volume" in b["vol"])
+        check(f"{label}: steady-state resync uses a handful of DB statements ({b['stmts']} vs {a['stmts']} per-order)",
+              b["stmts"] <= 8 and b["commits"] <= 1 and a["stmts"] > 100,
+              f"batched={b['stmts']} stmts/{b['commits']} commits, rowwise={a['stmts']} stmts/{a['commits']} commits")
+
+    tmp = tempfile.mkdtemp(prefix="tmbatch-")
+    await exercise(lambda n: Store(os.path.join(tmp, n + ".db")), "SQLite")
+
+    pg_url = os.environ.get("TEST_DATABASE_URL", "postgresql://tmtest:tmtest@localhost:5432/tmtest")
+    pg_ok = False
+    try:
+        import psycopg
+        with psycopg.connect(pg_url, connect_timeout=3):
+            pg_ok = True
+    except Exception:  # noqa: BLE001
+        pg_ok = False
+    if pg_ok:
+        import psycopg
+
+        def mkpg(n):
+            schema = "vt_" + n.lower()
+            with psycopg.connect(pg_url, autocommit=True) as c:
+                c.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+            return Store(database_url=pg_url, pg_schema=schema)
+
+        await exercise(mkpg, "PostgreSQL")
+
+        # Cross-user duplicate ids on PostgreSQL: the constraint is named orders_pkey there.
+        st = mkpg("dup")
+        st.for_user("1").insert_order(id="dup-1", mode="live", symbol="QQQ", side="buy", type="limit",
+                                      price="1", qty="1", status="complete")
+        err = None
+        try:
+            st.for_user("2").insert_order(id="dup-1", mode="live", symbol="QQQ", side="buy", type="limit",
+                                          price="1", qty="1", status="complete")
+        except Exception as exc:  # noqa: BLE001
+            err = repr(exc)
+        owner = st.conn.execute("SELECT user_id FROM orders WHERE id='dup-1'").fetchone()[0]
+        check("PostgreSQL: insert_order of an id owned by a different-key user is a no-op, not an error",
+              err is None and str(owner) == "1", f"{err} owner={owner}")
+        st.close()
+    else:
+        print("SKIP PostgreSQL batched sync checks (no local PostgreSQL reachable)")
+
+
+
 async def main() -> int:
     test_rules()
     client = TrueMarketsClient(None)
@@ -4225,6 +4400,7 @@ async def main() -> int:
     test_bot_token_env_aliases()
     await test_audit_regressions()
     test_postgres_adapter()
+    await test_batched_live_fill_sync()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     print(f"\n==== {passed}/{len(RESULTS)} checks passed ====")
     for n, ok, d in RESULTS:

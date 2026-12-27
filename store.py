@@ -984,7 +984,10 @@ class Store:
                 return
             except _INTEGRITY_ERRORS as exc:
                 self.conn.rollback()
-                if "orders.id" not in str(exc) or o.get("id") is None:
+                # SQLite names the column ("UNIQUE constraint failed: orders.id"); PostgreSQL names the
+                # primary-key constraint ("duplicate key value violates unique constraint "orders_pkey"").
+                msg = str(exc)
+                if not ("orders.id" in msg or "orders_pkey" in msg) or o.get("id") is None:
                     raise
             row = self.conn.execute("SELECT user_id FROM orders WHERE id=?", (str(o["id"]),)).fetchone()
             if row is None:
@@ -1048,6 +1051,102 @@ class Store:
             else:
                 self.conn.execute("UPDATE orders SET updated_at=? WHERE id=?", (ts, order_id))
             self.conn.commit()
+
+    # ---- batched live fill sync helpers ----
+    _SYNC_UPDATE_COLUMNS = ("status", "filled_qty", "avg_price", "fee", "note", "liquidity",
+                            "maker_notional", "points", "updated_at")
+    _SYNC_INSERT_COLUMNS = ("id", "user_id", "mode", "symbol", "side", "type", "price", "qty",
+                            "status", "source", "created_at", "updated_at")
+    _SYNC_CHUNK = 400
+
+    def list_orders_for_sync(self, user_id: str | None = None) -> list[dict]:
+        """Every order row visible to get_order() for this user, in ONE query."""
+        with self._lock:
+            if user_id is not None:
+                rows = self.conn.execute("SELECT * FROM orders WHERE user_id=?", (str(user_id),)).fetchall()
+            else:
+                rows = self.conn.execute("SELECT * FROM orders").fetchall()
+        return [dict(r) for r in rows]
+
+    def order_owners(self, order_ids: list[str]) -> dict[str, str]:
+        """{order_id: owning user_id} for the ids that already exist (any user)."""
+        ids = [str(i) for i in order_ids]
+        out: dict[str, str] = {}
+        with self._lock:
+            for i in range(0, len(ids), self._SYNC_CHUNK):
+                chunk = ids[i:i + self._SYNC_CHUNK]
+                rows = self.conn.execute(
+                    f"SELECT id, user_id FROM orders WHERE id IN ({','.join('?' * len(chunk))})", chunk).fetchall()
+                for r in rows:
+                    out[str(r["id"])] = str(r["user_id"])
+        return out
+
+    def insert_orders_bulk(self, rows: list[dict], user_id: str | None = None) -> None:
+        """Insert new order rows with one multi-row INSERT per chunk, in a single transaction.
+
+        Raises on a duplicate id (caller falls back to the per-row insert_order path, which
+        handles cross-user duplicates / history adoption).
+        """
+        if not rows:
+            return
+        now = time.time()
+        cols = self._SYNC_INSERT_COLUMNS
+        values: list[tuple] = []
+        for o in rows:
+            o = dict(o)
+            o["user_id"] = str(user_id) if user_id is not None else str(o.get("user_id", "0"))
+            o.setdefault("created_at", now)
+            o["updated_at"] = now
+            values.append(tuple(o.get(c) for c in cols))
+        one = "(" + ",".join("?" * len(cols)) + ")"
+        with self._lock:
+            try:
+                for i in range(0, len(values), self._SYNC_CHUNK):
+                    chunk = values[i:i + self._SYNC_CHUNK]
+                    params = tuple(v for row in chunk for v in row)
+                    self.conn.execute(
+                        f"INSERT INTO orders({','.join(cols)}) VALUES" + ",".join([one] * len(chunk)), params)
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
+
+    def update_orders_bulk(self, updates: list[tuple[str, dict]], user_id: str | None = None) -> None:
+        """Apply many order updates in ONE transaction (one UPDATE ... FROM (VALUES ...) per column set).
+
+        updates: [(order_id, fields)]. Each update matches the exact order id, like update_order().
+        """
+        if not updates:
+            return
+        groups: dict[tuple[str, ...], list[tuple]] = {}
+        for oid, fields in updates:
+            unknown = set(fields) - set(self._SYNC_UPDATE_COLUMNS)
+            if unknown:
+                raise ValueError(f"update_orders_bulk: unsupported columns {sorted(unknown)}")
+            cols = tuple(c for c in self._SYNC_UPDATE_COLUMNS if c in fields)
+            groups.setdefault(cols, []).append((str(oid), *(fields[c] for c in cols)))
+        with self._lock:
+            try:
+                for cols, rows in groups.items():
+                    sets = ", ".join(
+                        f"{c} = CAST(v.column{n + 2} AS {'REAL' if c == 'updated_at' else 'TEXT'})"
+                        for n, c in enumerate(cols))
+                    width = len(cols) + 1
+                    one = "(" + ",".join("?" * width) + ")"
+                    for i in range(0, len(rows), self._SYNC_CHUNK):
+                        chunk = rows[i:i + self._SYNC_CHUNK]
+                        params: list = [v for row in chunk for v in row]
+                        where_user = ""
+                        if user_id is not None:
+                            where_user = " AND o.user_id = ?"
+                            params.append(str(user_id))
+                        sql = (f"UPDATE orders AS o SET {sets} FROM (VALUES " + ",".join([one] * len(chunk))
+                               + f") AS v WHERE o.id = v.column1{where_user}")
+                        self.conn.execute(sql, params)
+                self.conn.commit()
+            except Exception:
+                self.conn.rollback()
+                raise
 
     def get_order(self, order_id: str, user_id: str | None = None) -> dict | None:
         with self._lock:
@@ -1992,6 +2091,18 @@ class UserStore:
 
     def set_updated_at(self, order_id: str, ts: float) -> None:
         self._store.set_updated_at(order_id, ts, user_id=self.user_id)
+
+    def list_orders_for_sync(self) -> list[dict]:
+        return self._store.list_orders_for_sync(user_id=self.user_id)
+
+    def order_owners(self, order_ids: list[str]) -> dict[str, str]:
+        return self._store.order_owners(order_ids)
+
+    def insert_orders_bulk(self, rows: list[dict]) -> None:
+        self._store.insert_orders_bulk(rows, user_id=self.user_id)
+
+    def update_orders_bulk(self, updates: list[tuple[str, dict]]) -> None:
+        self._store.update_orders_bulk(updates, user_id=self.user_id)
 
     def get_order(self, order_id: str) -> dict | None:
         return self._store.get_order(order_id, user_id=self.user_id)
