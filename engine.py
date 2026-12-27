@@ -494,16 +494,22 @@ class Engine:
             self._sync_ok = ok
             return ok
 
-    async def _sync_live_fills_now(self) -> bool:
+    def _adopt_history_if_needed(self) -> None:
         adopt = getattr(self.store, "adopt_history_from_same_key", None)
-        if callable(adopt):
-            try:
-                moved = adopt()
-                if moved and moved.get("from"):
-                    log.info("adopted history from previous Telegram id(s) %s sharing this True Markets key: "
-                             "%d orders, %d cycles", ",".join(moved["from"]), moved["orders"], moved["cycles"])
-            except Exception as exc:  # noqa: BLE001
-                log.warning("history adoption skipped: %s", exc)
+        if not callable(adopt):
+            return
+        try:
+            moved = adopt()
+            if moved and moved.get("from"):
+                log.info("adopted history from previous Telegram id(s) %s sharing this True Markets key: "
+                         "%d orders, %d cycles", ",".join(moved["from"]), moved["orders"], moved["cycles"])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("history adoption skipped: %s", exc)
+
+    async def _sync_live_fills_now(self) -> bool:
+        # Adoption is a synchronous DB write; keep it off the event loop and run it
+        # even when the exchange order list cannot be fetched.
+        await asyncio.to_thread(self._adopt_history_if_needed)
         try:
             remote = await self.client.list_all_orders(venue="cefi")
         except Exception as exc:  # noqa: BLE001
@@ -523,6 +529,10 @@ class Engine:
                 trades_by_order.setdefault(str(ext), []).append(t)
         except Exception as exc:  # noqa: BLE001
             log.warning("cefi trade report sync failed (liquidity falls back to taker): %s", exc)
+        return await asyncio.to_thread(self._apply_live_fill_sync, remote, trades_by_order)
+
+    def _apply_live_fill_sync(self, remote: list, trades_by_order: dict[str, list[dict]]) -> bool:
+        """Apply fetched exchange fills to local storage. Runs in a worker thread."""
         for d in remote:
             oid = d.get("order_id") or d.get("id")
             if not oid:
@@ -593,6 +603,7 @@ class Engine:
         log.info("live fill sync: %d filled orders, volume $%.2f, est Arena points %.1f (trade reports for %d orders)",
                  len(rows), vol, pts, len(trades_by_order))
         return True
+
 
     # ---------------- safety ----------------
     def daily_volume(self) -> Decimal:

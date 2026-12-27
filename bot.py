@@ -2612,38 +2612,6 @@ async def send_daily_recaps(application: Application, now: float | None = None, 
 
 
 
-def _start_thread_stack_watchdog() -> None:
-    """Daemon thread: if the asyncio loop is blocked, still log the main-thread stack."""
-    import sys
-    import traceback
-
-    def _watch() -> None:
-        main_id = threading.main_thread().ident
-        while True:
-            time.sleep(20)
-            frame = sys._current_frames().get(main_id)
-            stack = "".join(traceback.format_stack(frame)) if frame is not None else "<no main frame>"
-            log.info("thread watchdog main stack:\n%s", stack[-2500:])
-
-    t = threading.Thread(target=_watch, name="stack-watchdog", daemon=True)
-    t.start()
-
-
-async def _loop_heartbeat(application: Application) -> None:
-    """Log periodically so a frozen event loop is visible in host logs."""
-    try:
-        while True:
-            await asyncio.sleep(30)
-            updater = application.updater
-            log.info(
-                "event loop heartbeat: updater_running=%s bot_id=%s",
-                bool(updater and updater.running),
-                getattr(application.bot, "id", None),
-            )
-    except asyncio.CancelledError:
-        return
-
-
 async def _daily_recap_loop(application: Application) -> None:
     interval = float(os.environ.get("DAILY_RECAP_POLL_SEC", "60"))
     try:
@@ -4074,14 +4042,6 @@ def build_app(token: str, engine: Engine, store: Store) -> Application:
             log.warning("startup state restore failed: %s", exc)
         application.bot_data["daily_recap_task"] = asyncio.create_task(
             _daily_recap_loop(application), name="daily-recap-scheduler")
-        try:
-            me = await application.bot.get_me()
-            log.info("telegram identity: id=%s username=@%s", me.id, me.username)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("telegram identity check failed: %s", type(exc).__name__)
-        application.bot_data["loop_heartbeat_task"] = asyncio.create_task(
-            _loop_heartbeat(application), name="loop-heartbeat")
-        _start_thread_stack_watchdog()
         log.info("bot ready in %s mode (public=%s, strategy=%s)",
                  engine.mode, is_public_mode(), engine.auto_strategy())
 
