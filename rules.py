@@ -131,11 +131,20 @@ def size_from_usd(usd: Decimal, price: Decimal) -> Decimal:
     return round_qty(D(usd) / D(price), D(price), "floor")
 
 
-def maker_price(side: str, bid: Decimal | None, ask: Decimal | None, ref: Decimal, spread_ticks: int = 0) -> Decimal:
+def maker_price(
+    side: str,
+    bid: Decimal | None,
+    ask: Decimal | None,
+    ref: Decimal,
+    spread_ticks: int = 0,
+    improve_ticks: int = 0,
+) -> Decimal:
     """Compute a passive post-only-style limit price that rests on the book without crossing.
 
-    - Buy: rests at or below best bid, strictly below best ask when ask is known.
-    - Sell: rests at or above best ask, strictly above best bid when bid is known.
+    - Buy: rests at best bid (or up to improve_ticks inside when spread >= 2 ticks and
+      spread_ticks == 0), always strictly below best ask when ask is known.
+    - Sell: rests at best ask (or up to improve_ticks inside when spread >= 2 ticks and
+      spread_ticks == 0), always strictly above best bid when bid is known.
     Always returns a positive tick-valid price.
     """
     side = side.lower()
@@ -144,10 +153,22 @@ def maker_price(side: str, bid: Decimal | None, ask: Decimal | None, ref: Decima
     ref = D(ref)
     bid_d = D(bid) if bid is not None and D(bid) > 0 else None
     ask_d = D(ask) if ask is not None and D(ask) > 0 else None
+    imp = max(0, int(improve_ticks))
 
     if side == "buy":
         if bid_d is not None:
             px = round_price(bid_d, "buy")
+            if spread_ticks == 0 and imp > 0 and ask_d is not None:
+                tick = bucket_for(px).tick
+                if ask_d - px >= tick * 2:
+                    max_passive = round_price(ask_d - tick, "buy")
+                    if max_passive >= ask_d:
+                        max_passive = ask_d - tick
+                    improved = round_price(px + tick * imp, "buy")
+                    if improved < ask_d and improved <= max_passive and improved > px:
+                        px = improved
+                    elif max_passive < ask_d and max_passive > px:
+                        px = max_passive
         elif ask_d is not None:
             tick = bucket_for(ask_d).tick
             px = round_price(max(ask_d - tick, tick), "buy")
@@ -172,6 +193,17 @@ def maker_price(side: str, bid: Decimal | None, ask: Decimal | None, ref: Decima
     # side == "sell"
     if ask_d is not None:
         px = round_price(ask_d, "sell")
+        if spread_ticks == 0 and imp > 0 and bid_d is not None:
+            tick = bucket_for(px).tick
+            if px - bid_d >= tick * 2:
+                min_passive = round_price(bid_d + tick, "sell")
+                if min_passive <= bid_d:
+                    min_passive = bid_d + tick
+                improved = round_price(px - tick * imp, "sell")
+                if improved > bid_d and improved >= min_passive and improved < px:
+                    px = improved
+                elif min_passive > bid_d and min_passive < px:
+                    px = min_passive
     elif bid_d is not None:
         tick = bucket_for(bid_d).tick
         px = round_price(bid_d + tick, "sell")
@@ -257,18 +289,12 @@ def compute_inventory_skew(
     }
 
 
-def skewed_maker_price(
+def effective_maker_spread_ticks(
     side: str,
-    bid: Decimal | None,
-    ask: Decimal | None,
-    ref: Decimal,
     base_spread_ticks: int = 0,
     skew: dict | None = None,
-) -> Decimal:
-    """Compute a strictly passive maker price adjusted by inventory skew.
-
-    Never crosses the opposite side of the book (buy < ask, sell > bid).
-    """
+) -> int:
+    """Effective passive offset ticks after applying inventory skew."""
     side_l = side.lower()
     if side_l not in ("buy", "sell"):
         raise RuleError(f"side must be buy or sell, got {side!r}")
@@ -285,7 +311,26 @@ def skewed_maker_price(
                 eff_ticks = eff_ticks + max(0, int(skew.get("sell_extra_ticks") or 0))
             elif bias == "heavy_base" and skew.get("sell_tighten"):
                 eff_ticks = 0
-    return maker_price(side_l, bid, ask, ref, spread_ticks=eff_ticks)
+    return eff_ticks
+
+
+def skewed_maker_price(
+    side: str,
+    bid: Decimal | None,
+    ask: Decimal | None,
+    ref: Decimal,
+    base_spread_ticks: int = 0,
+    skew: dict | None = None,
+    improve_ticks: int = 0,
+) -> Decimal:
+    """Compute a strictly passive maker price adjusted by inventory skew.
+
+    Never crosses the opposite side of the book (buy < ask, sell > bid).
+    """
+    side_l = side.lower()
+    eff_ticks = effective_maker_spread_ticks(side_l, base_spread_ticks, skew)
+    eff_improve = max(0, int(improve_ticks)) if eff_ticks == 0 else 0
+    return maker_price(side_l, bid, ask, ref, spread_ticks=eff_ticks, improve_ticks=eff_improve)
 
 
 MAX_DAILY_VOLUME_CAP = D("30000")

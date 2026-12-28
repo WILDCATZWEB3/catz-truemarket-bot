@@ -3282,8 +3282,9 @@ async def test_markets_skew_execution_export() -> None:
 
         eng.set_inventory_skew(False)
         o_skew_off = await eng.place("NVDAC", "buy", "limit", usd_amount=D("14"), source="auto", post_only=True)
-        check("Maker buy rests at exact best bid when skew OFF",
-              o_skew_off["price"] == D("140.00"), f"px={o_skew_off['price']}")
+        check("Maker buy does not back off when skew OFF (steps +1 tick inside >=2-tick spread)",
+              o_skew_off["price"] == D("140.001") and D("140.00") <= o_skew_off["price"] < D("140.02"),
+              f"px={o_skew_off['price']}")
         await eng.cancel(o_skew_off["id"])
         eng.set_inventory_skew(True)
 
@@ -4372,6 +4373,126 @@ async def test_batched_live_fill_sync() -> None:
 
 
 
+
+async def test_maker_fill_reliability():
+    print("\n=== 24. Maker-First fill reliability (1-tick improve, queue preservation, skew-safe drift, undercut requote) ===")
+    # 1. rules.maker_price improve_ticks=1: steps +1 tick inside >=2-tick spread, never crosses on 1-tick/locked book
+    b_wide = rules.maker_price("buy", D("140.000"), D("140.050"), D("140.025"), improve_ticks=1)
+    s_wide = rules.maker_price("sell", D("140.000"), D("140.050"), D("140.025"), improve_ticks=1)
+    check("maker_price improve_ticks=1 steps 1 tick inside on >=2-tick spread (strictly non-crossing)",
+          b_wide == D("140.001") and s_wide == D("140.049") and b_wide < D("140.050") and s_wide > D("140.000"),
+          f"buy={b_wide} sell={s_wide}")
+
+    b_1t = rules.maker_price("buy", D("679.362"), D("679.363"), D("679.3625"), improve_ticks=1)
+    s_1t = rules.maker_price("sell", D("679.362"), D("679.363"), D("679.3625"), improve_ticks=1)
+    check("maker_price improve_ticks=1 never crosses on 1-tick spread",
+          b_1t == D("679.362") and s_1t == D("679.363"),
+          f"buy={b_1t} sell={s_1t}")
+
+    b_cush = rules.maker_price("buy", D("140.000"), D("140.050"), D("140.025"), spread_ticks=1, improve_ticks=1)
+    check("maker_price spread_ticks>0 overrides improve_ticks",
+          b_cush == D("139.999"), f"got={b_cush}")
+
+    class _Static1TickClient:
+        base_url = "https://api.truemarkets.co"
+        has_key = False
+        _shared = None
+        def __init__(self, bid: Decimal, ask: Decimal):
+            self.bid = bid
+            self.ask = ask
+        async def arena_assets(self):
+            return {"QQQ": {"id": "a-qqq", "symbol": "QQQ", "tradeable": True, "order_types": ["limit", "market"]}}
+        async def book(self, symbol: str, **kw):
+            return {"bid": self.bid, "ask": self.ask, "last_trade": self.bid, "received_at": time.time()}
+        async def price(self, symbol: str, **kw):
+            return {"last": (self.bid + self.ask) / 2, "change_24h_pct": D(0)}
+        async def close(self):
+            return None
+
+    tmp = tempfile.mkdtemp(prefix="tmmakerfix-")
+    # 2. Queue-priority preservation: static 1-tick book does NOT cancel/repost every maker_requote_sec
+    st = Store(os.path.join(tmp, "q.db"))
+    fc = _Static1TickClient(D("679.362"), D("679.363"))
+    eng = Engine(fc, st, dry_run_default=True, poll_interval=0.05,
+                 maker_requote_sec=0.2, maker_max_requotes=3, maker_fallback_taker=False)
+    job = AutoJob("QQQ", D("25"), 0.1, 1, strategy="maker")
+
+    async def cross_late():
+        # Cross after 0.35s (> maker_requote_sec=0.2s, < patience=0.8s): old code would have canceled & lost queue!
+        await asyncio.sleep(0.35)
+        fc.bid = D("679.361")
+        fc.ask = D("679.362")
+
+    t_cross = asyncio.create_task(cross_late())
+    cur, err = await eng._auto_buy(job)
+    await t_cross
+    buys = [o for o in st.list_orders(mode="dry", symbol="QQQ") if o["side"] == "buy"]
+    check("maker buy preserves queue priority on static 1-tick book (1 order, 0 premature cancels) and fills as maker",
+          cur is not None and err is None and len(buys) == 1 and cur["liquidity"] == "maker",
+          f"orders={len(buys)} liq={cur['liquidity'] if cur else None} err={err}")
+
+    # 3. Skewed-quote drift fix: heavy_base skew does NOT falsely trigger immediate drift=True on poll 0
+    st2 = Store(os.path.join(tmp, "sk.db"))
+    fc2 = _Static1TickClient(D("140.000"), D("140.020"))
+    eng2 = Engine(fc2, st2, dry_run_default=True, poll_interval=0.05, maker_requote_sec=0.25, maker_max_requotes=2)
+    eng2.set_limit("max_order", D("20000"))
+    st2.insert_order(id="dry-hb", mode="dry", symbol="QQQ", side="buy", type="limit",
+                     price="140.000", qty="60", filled_qty="60", avg_price="140.000",
+                     status="complete", liquidity="maker", source="manual")
+    b_sk = await eng2.place("QQQ", "buy", "limit", usd_amount=D("14"), source="auto", post_only=True)
+    _, drifted_static = await eng2._wait_fill_or_drift(
+        None, b_sk["id"], "QQQ", "buy", b_sk["price"], 0.15, requote_on_drift=True,
+        eff_spread_ticks=b_sk["maker_eff_spread_ticks"], improved=b_sk["maker_improved"],
+    )
+    check("skewed maker buy does NOT falsely self-cancel when BBO is unchanged",
+          b_sk["maker_eff_spread_ticks"] >= 2 and drifted_static is False,
+          f"eff_t={b_sk['maker_eff_spread_ticks']} drifted={drifted_static}")
+    await eng2.cancel(b_sk["id"])
+
+    # 4. No self-outbid when improved (+1t inside): book showing our own bid == quoted_px does NOT drift
+    st3 = Store(os.path.join(tmp, "no_self.db"))
+    fc3 = _Static1TickClient(D("140.000"), D("140.050"))
+    eng3 = Engine(fc3, st3, dry_run_default=True, poll_interval=0.05, maker_requote_sec=0.25)
+    eng3.set_inventory_skew(False)
+    b_imp = await eng3.place("QQQ", "buy", "limit", usd_amount=D("14"), source="auto", post_only=True)
+    fc3.bid = b_imp["price"]  # simulate our own order now appearing as top of book
+    _, drifted_self = await eng3._wait_fill_or_drift(
+        None, b_imp["id"], "QQQ", "buy", b_imp["price"], 0.15, requote_on_drift=True,
+        eff_spread_ticks=b_imp["maker_eff_spread_ticks"], improved=b_imp["maker_improved"],
+    )
+    check("improved maker buy at #1 top-of-book does NOT self-outbid",
+          b_imp["maker_improved"] is True and b_imp["price"] == D("140.001") and drifted_self is False,
+          f"px={b_imp['price']} improved={b_imp['maker_improved']} drifted={drifted_self}")
+    await eng3.cancel(b_imp["id"])
+
+    # 5. Fast undercut requote + maker fill on _auto_sell
+    st4 = Store(os.path.join(tmp, "sell_uc.db"))
+    fc4 = _Static1TickClient(D("140.000"), D("140.100"))
+    eng4 = Engine(fc4, st4, dry_run_default=True, poll_interval=0.05, maker_requote_sec=0.35, maker_max_requotes=2)
+    eng4.set_inventory_skew(False)
+    await eng4.place("QQQ", "buy", "limit", usd_amount=D("14"), source="manual")
+    _, h4, _ = eng4.paper_state()
+    job4 = AutoJob("QQQ", D("14"), 0.1, 1, strategy="maker")
+
+    async def drive_sell():
+        await asyncio.sleep(0.12)
+        # Undercut our resting ask (140.099) by moving ask to 140.050 -> triggers fast requote to 140.049
+        fc4.ask = D("140.050")
+        await asyncio.sleep(0.35)
+        # Now lift bid to 140.049 -> fills requoted sell as MAKER!
+        fc4.bid = D("140.049")
+
+    ds = asyncio.create_task(drive_sell())
+    scur, serr = await eng4._auto_sell(job4, h4["QQQ"], D("140.100"))
+    await ds
+    check("maker sell requotes quickly on undercut and fills as maker (3x pts)",
+          scur is not None and serr is None and scur["liquidity"] == "maker" and scur["requotes"] >= 1,
+          f"scur={scur} err={serr}")
+
+    import shutil as _shutil
+    _shutil.rmtree(tmp, ignore_errors=True)
+
+
 async def main() -> int:
     test_rules()
     client = TrueMarketsClient(None)
@@ -4401,6 +4522,7 @@ async def main() -> int:
     await test_audit_regressions()
     test_postgres_adapter()
     await test_batched_live_fill_sync()
+    await test_maker_fill_reliability()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     print(f"\n==== {passed}/{len(RESULTS)} checks passed ====")
     for n, ok, d in RESULTS:

@@ -117,6 +117,15 @@ def day_start_utc() -> float:
     return datetime(now.year, now.month, now.day, tzinfo=timezone.utc).timestamp()
 
 
+def is_us_market_hours(now_utc: datetime | None = None) -> bool:
+    """True during regular US equity hours (Mon-Fri 13:30-20:00 UTC, approx 9:30-16:00 ET)."""
+    dt = now_utc or datetime.now(timezone.utc)
+    if dt.weekday() >= 5:
+        return False
+    mins = dt.hour * 60 + dt.minute
+    return 13 * 60 + 30 <= mins < 20 * 60
+
+
 def arena_points(symbol: str, notional: Decimal, liquidity: str) -> Decimal:
     base = D(3) if liquidity == "maker" else D(1)
     mult = D(10) if symbol.upper() in LOW_LIQ_SYMBOLS else D(1)
@@ -162,11 +171,13 @@ class Engine:
         saved_req = store.get_setting("maker_requote_sec")
         saved_max_req = store.get_setting("maker_max_requotes")
         saved_spread = store.get_setting("maker_spread_ticks")
+        saved_improve = store.get_setting("maker_improve_ticks")
         self.maker_requote_sec = float(maker_requote_sec if maker_requote_sec is not None
                                        else (saved_req if saved_req is not None else os.environ.get("MAKER_REQUOTE_SEC", "10")))
         self.maker_max_requotes = int(maker_max_requotes if maker_max_requotes is not None
                                       else (saved_max_req if saved_max_req is not None else os.environ.get("MAKER_MAX_REQUOTES", "3")))
         self.maker_spread_ticks = max(0, int(saved_spread)) if saved_spread is not None else 0
+        self.maker_improve_ticks = max(0, int(saved_improve if saved_improve is not None else os.environ.get("MAKER_IMPROVE_TICKS", "1")))
         if maker_fallback_taker is None:
             self.maker_fallback_taker = os.environ.get("MAKER_FALLBACK_TAKER", "false").strip().lower() in ("1", "true", "yes", "on")
         else:
@@ -916,6 +927,8 @@ class Engine:
         last = q["mid"]
         price_basis = "explicit"
         applied_skew: dict | None = None
+        eff_spread_ticks = 0
+        maker_improved = False
         if order_type == "limit":
             if price is None:
                 if post_only:
@@ -928,12 +941,20 @@ class Engine:
                     eff_skew = applied_skew
                     if closing and side == "sell" and applied_skew and applied_skew.get("bias") == "heavy_quote":
                         eff_skew = None
+                    eff_spread_ticks = rules.effective_maker_spread_ticks(side, self.maker_spread_ticks, eff_skew)
                     px = rules.skewed_maker_price(
                         side, q["bid"], q["ask"], last,
                         base_spread_ticks=self.maker_spread_ticks,
                         skew=eff_skew,
+                        improve_ticks=self.maker_improve_ticks,
+                    )
+                    maker_improved = bool(
+                        (side == "buy" and q["bid"] is not None and px > q["bid"])
+                        or (side == "sell" and q["ask"] is not None and px < q["ask"])
                     )
                     price_basis = "maker bid" if side == "buy" else "maker ask"
+                    if maker_improved:
+                        price_basis += " (+1t inside)"
                     if eff_skew and eff_skew.get("bias") != "neutral":
                         extra = eff_skew["buy_extra_ticks"] if side == "buy" else eff_skew["sell_extra_ticks"]
                         if extra > 0:
@@ -995,6 +1016,8 @@ class Engine:
             out = await self._place_live(asset, symbol, side, order_type, qty, px, last, source)
         out["quote"] = q
         out["price_basis"] = price_basis
+        out["maker_improved"] = maker_improved
+        out["maker_eff_spread_ticks"] = eff_spread_ticks
         if applied_skew is not None:
             out["inventory_skew"] = applied_skew
         return out
@@ -1183,7 +1206,6 @@ class Engine:
         if q <= 0:
             raise TradeError("quantity must be positive")
         return await self.place(symbol, "sell", "market" if market else "limit", qty=q, price=price)
-
     # ---------------- stats ----------------
     async def stats(self) -> dict:
         if not self.is_dry:
@@ -1320,6 +1342,11 @@ class Engine:
             elif ask and ask_sz:
                 depth_usd = ask * ask_sz
 
+            spread_ticks = None
+            if bid and ask and ask >= bid:
+                tick = rules.bucket_for(ask).tick
+                spread_ticks = int(((ask - bid) / tick).to_integral_value())
+
             maker_score = 0.0
             if tradeable and bid and ask and spread_bps is not None and spread_bps <= D("500"):
                 rec = float((book or {}).get("received_at") or 0.0)
@@ -1328,7 +1355,10 @@ class Engine:
                 has_trade_bonus = 10.0 if last_trade else 0.0
                 mult_bonus = 5.0 if sym in LOW_LIQ_SYMBOLS else 0.0
                 depth_bonus = min(30.0, float(depth_usd) / 500.0) if depth_usd and depth_usd > 0 else 0.0
-                maker_score = 1000.0 / (1.0 + float(spread_bps)) + fresh_bonus + has_trade_bonus + mult_bonus + depth_bonus
+                # Tight >=2-tick spreads allow 1-tick inside improvement for #1 priority; deprioritize wide illiquid spreads
+                improve_bonus = 150.0 if (spread_ticks is not None and spread_ticks >= 2 and spread_bps <= D("5")) else 0.0
+                wide_mult = 0.5 if spread_bps > D("15") else 1.0
+                maker_score = (1000.0 / (1.0 + float(spread_bps)) + improve_bonus + fresh_bonus + has_trade_bonus + mult_bonus + depth_bonus) * wide_mult
 
             return {
                 "symbol": sym,
@@ -1338,6 +1368,7 @@ class Engine:
                 "ask": ask,
                 "mid": mid,
                 "spread_bps": spread_bps,
+                "spread_ticks": spread_ticks,
                 "bid_size": bid_sz,
                 "ask_size": ask_sz,
                 "depth_usd": depth_usd,
@@ -1409,14 +1440,19 @@ class Engine:
             fresh_bonus = max(0.0, 20.0 - min(age_sec, 20.0))  # 0..20
             has_trade_bonus = 10.0 if book.get("last_trade") else 0.0
             mult_bonus = 5.0 if sym in LOW_LIQ_SYMBOLS else 0.0
-            # Higher score = tighter spread + fresher/more active book
-            score = 1000.0 / (1.0 + float(spread_bps)) + fresh_bonus + has_trade_bonus + mult_bonus
+            tick = rules.bucket_for(ask).tick
+            spread_ticks = int(((ask - bid) / tick).to_integral_value())
+            improve_bonus = 150.0 if (spread_ticks >= 2 and spread_bps <= D("5")) else 0.0
+            wide_mult = 0.5 if spread_bps > D("15") else 1.0
+            # Higher score = tighter spread + #1 priority improvability + fresher/more active book (penalize wide spreads)
+            score = (1000.0 / (1.0 + float(spread_bps)) + improve_bonus + fresh_bonus + has_trade_bonus + mult_bonus) * wide_mult
             return {
                 "symbol": sym,
                 "bid": bid,
                 "ask": ask,
                 "mid": mid,
                 "spread_bps": spread_bps,
+                "spread_ticks": spread_ticks,
                 "age_sec": age_sec,
                 "last_trade": book.get("last_trade"),
                 "score": score,
@@ -1543,11 +1579,22 @@ class Engine:
             cur = await self.get_order(order_id)
         return cur
 
-    async def _wait_fill_or_drift(self, job: AutoJob | None, order_id: str, symbol: str, side: str,
-                                  quoted_px: Decimal, timeout: float, requote_on_drift: bool = True) -> tuple[dict, bool]:
-        """Wait for a resting maker order to fill, stopping early if BBO drifts away."""
-        end = time.time() + timeout
+    async def _wait_fill_or_drift(
+        self,
+        job: AutoJob | None,
+        order_id: str,
+        symbol: str,
+        side: str,
+        quoted_px: Decimal,
+        timeout: float,
+        requote_on_drift: bool = True,
+        eff_spread_ticks: int | None = None,
+        improved: bool = False,
+    ) -> tuple[dict, bool]:
+        """Wait for a resting maker order to fill, stopping early only if outbid/undercut or spread opens."""
+        end = time.time() + max(0.0, timeout)
         step = min(self.poll_interval, 1.0)
+        spread_t = self.maker_spread_ticks if eff_spread_ticks is None else max(0, int(eff_spread_ticks))
         cur = await self.get_order(order_id)
         drifted = False
         while cur and cur["status"] not in FINAL and time.time() < end:
@@ -1556,10 +1603,33 @@ class Engine:
             if requote_on_drift:
                 try:
                     q = await self.quote(symbol)
-                    target_px = rules.maker_price(side, q["bid"], q["ask"], q["mid"], spread_ticks=self.maker_spread_ticks)
-                    if (side == "buy" and target_px > quoted_px) or (side == "sell" and target_px < quoted_px):
-                        drifted = True
-                        break
+                    bid, ask = q.get("bid"), q.get("ask")
+                    if spread_t == 0:
+                        if side == "buy":
+                            if bid is not None and bid > quoted_px:
+                                drifted = True
+                                break
+                            if (not improved and self.maker_improve_ticks > 0
+                                    and bid is not None and ask is not None and bid == quoted_px):
+                                tick = rules.bucket_for(quoted_px).tick
+                                if ask - bid >= tick * 2:
+                                    drifted = True
+                                    break
+                        else:
+                            if ask is not None and ask < quoted_px:
+                                drifted = True
+                                break
+                            if (not improved and self.maker_improve_ticks > 0
+                                    and bid is not None and ask is not None and ask == quoted_px):
+                                tick = rules.bucket_for(quoted_px).tick
+                                if ask - bid >= tick * 2:
+                                    drifted = True
+                                    break
+                    else:
+                        target_px = rules.maker_price(side, bid, ask, q["mid"], spread_ticks=spread_t)
+                        if (side == "buy" and target_px > quoted_px) or (side == "sell" and target_px < quoted_px):
+                            drifted = True
+                            break
                 except Exception:  # noqa: BLE001
                     pass
             await asyncio.sleep(min(step, max(0.05, end - time.time())))
@@ -1587,15 +1657,27 @@ class Engine:
         buy_requotes = 0
         if job.strategy == "maker":
             attempts = max(1, self.maker_max_requotes + 1)
+            patience_sec = max(self.maker_requote_sec, self.maker_requote_sec * attempts)
+            deadline = time.time() + patience_sec
             for attempt in range(attempts):
                 if job.stop_requested or job.shutdown_requested or self.kill_switch:
                     return None, "stopped"
+                rem_wait = max(0.05, deadline - time.time())
                 job.state = f"maker buying ({attempt + 1}/{attempts})"
                 buy = await self.place(sym, "buy", "limit", usd_amount=job.usd_per_trade, source="auto", post_only=True)
                 if buy.get("inventory_skew") is not None:
                     job.last_skew = buy["inventory_skew"]
                 cur, drifted = await self._wait_fill_or_drift(
-                    job, buy["id"], sym, "buy", buy["price"], self.maker_requote_sec, requote_on_drift=True)
+                    job,
+                    buy["id"],
+                    sym,
+                    "buy",
+                    buy["price"],
+                    rem_wait,
+                    requote_on_drift=(attempt + 1 < attempts),
+                    eff_spread_ticks=buy.get("maker_eff_spread_ticks"),
+                    improved=bool(buy.get("maker_improved")),
+                )
                 if job.shutdown_requested or self.kill_switch:
                     if cur and cur["status"] not in FINAL:
                         try:
@@ -1616,16 +1698,19 @@ class Engine:
                 if cur["filled_qty"] > 0:
                     cur["requotes"] = buy_requotes
                     return cur, None
+                if job.stop_requested:
+                    return None, "stopped"
+                if not drifted or time.time() >= deadline:
+                    # Patience window elapsed while holding queue priority without being outbid
+                    break
                 buy_requotes += 1
                 try:
                     self.store.update_order(buy["id"], requote_count=1)
                 except Exception:  # noqa: BLE001
                     pass
-                if job.stop_requested:
-                    return None, "stopped"
                 if attempt + 1 < attempts:
                     job.state = "requoting maker buy"
-                    if not await self._sleep_interruptible(job, 0.25 if drifted else 1.0):
+                    if not await self._sleep_interruptible(job, 0.2):
                         return None, "stopped"
             if not self.maker_fallback_taker:
                 return None, "unfilled"
@@ -1794,7 +1879,23 @@ class Engine:
                         if job.stop_requested or job.shutdown_requested or self.kill_switch:
                             break
                         job.state = "requoting"
-                        await self.say(f"{tag}🤖 {sym}: {job.strategy} buy did not fill, canceled cleanly. Re-quoting.")
+                        hint = ""
+                        if job.strategy == "maker":
+                            try:
+                                q_now = await self.quote(sym)
+                                b_now, a_now, m_now = q_now.get("bid"), q_now.get("ask"), q_now.get("mid")
+                                notes_parts = []
+                                if b_now and a_now and m_now and m_now > 0:
+                                    sp_bps = ((a_now - b_now) / m_now) * D("10000")
+                                    if sp_bps > D("10"):
+                                        notes_parts.append(f"wide spread {sp_bps:.1f} bps — try tighter pairs like SPY/QQQ/AAPLC/NVDAC or /auto rotate")
+                                if not is_us_market_hours():
+                                    notes_parts.append("US equities after-hours (slower maker flow)")
+                                if notes_parts:
+                                    hint = " (" + "; ".join(notes_parts) + ")"
+                            except Exception:  # noqa: BLE001
+                                pass
+                        await self.say(f"{tag}🤖 {sym}: {job.strategy} buy did not fill, canceled cleanly. Re-quoting.{hint}")
                         if not await self._sleep_interruptible(job, 2):
                             break
                         continue
@@ -1944,22 +2045,16 @@ class Engine:
                 kinds.add(kind)
                 last_id = cur["id"]
 
-        plan: list[tuple[str, bool]] = []
-        if job.strategy == "maker" and not job.stop_requested and not self.kill_switch:
-            for _ in range(max(1, self.maker_max_requotes)):
-                plan.append(("limit", True))
-        plan.extend([("limit", False), ("limit", False), ("limit", False), ("market", False), ("market", False)])
-
         settle_checked = False
         reconciled_empty = False
-        for kind, is_maker in plan:
-            if dust(remaining) or job.shutdown_requested:
-                break
+
+        async def _next_sell_qty() -> Decimal | None:
+            nonlocal settle_checked, reconciled_empty, remaining, err
             q, avail_seen = await sell_qty()
             if q <= 0:
                 if filled_total > 0:
                     remaining = D(0)
-                    break
+                    return None
                 if not settle_checked and not job.shutdown_requested:
                     settle_checked = True
                     await asyncio.sleep(1.5)
@@ -1968,14 +2063,87 @@ class Engine:
                     reconciled_empty = True
                     err = f"no available {sym} balance to sell (available {fmt(avail_seen or D(0))})"
                     log.warning("auto sell %s aborted: %s", sym, err)
+                    return None
+            return q
+
+        # Phase 1: Maker-First passive sell — preserves queue priority, requotes immediately on undercut
+        if job.strategy == "maker" and not job.stop_requested and not self.kill_switch:
+            maker_attempts = max(1, self.maker_max_requotes + 1)
+            maker_patience = max(self.maker_requote_sec, self.maker_requote_sec * max(1, self.maker_max_requotes))
+            maker_deadline = time.time() + maker_patience
+            for m_attempt in range(maker_attempts):
+                if dust(remaining) or job.shutdown_requested or job.stop_requested or self.kill_switch:
                     break
+                rem_wait = max(0.05, maker_deadline - time.time())
+                q = await _next_sell_qty()
+                if q is None:
+                    break
+                try:
+                    sell = await self.place(sym, "sell", "limit", qty=q, source="auto", closing=True, post_only=True)
+                    if sell.get("inventory_skew") is not None:
+                        job.last_skew = sell["inventory_skew"]
+                except TradeError as exc:
+                    err = str(exc)
+                    log.warning("auto sell limit(maker=True) %s failed: %s", sym, err)
+                    if "Insufficient " in err:
+                        _, avail_now = await sell_qty()
+                        if avail_now is not None and (avail_now <= 0 or dust(avail_now)):
+                            if filled_total > 0:
+                                remaining = D(0)
+                            else:
+                                reconciled_empty = True
+                            break
+                    await asyncio.sleep(1)
+                    continue
+                cur, drifted = await self._wait_fill_or_drift(
+                    job,
+                    sell["id"],
+                    sym,
+                    "sell",
+                    sell["price"],
+                    rem_wait,
+                    requote_on_drift=(m_attempt + 1 < maker_attempts),
+                    eff_spread_ticks=sell.get("maker_eff_spread_ticks"),
+                    improved=bool(sell.get("maker_improved")),
+                )
+                if cur and cur["status"] not in FINAL:
+                    try:
+                        cur = await self.cancel(sell["id"])
+                    except TradeError as exc:
+                        log.warning("cancel unfilled auto sell failed: %s", exc)
+                        cur = await self.get_order(sell["id"]) or cur
+                if cur and cur["status"] in ("failed", "canceled") and cur["filled_qty"] <= 0:
+                    err = err or f"limit sell {cur['status']}"
+                take(cur, "maker limit")
+                if dust(remaining):
+                    break
+                if drifted and m_attempt + 1 < maker_attempts and time.time() < maker_deadline:
+                    sell_requotes += 1
+                    try:
+                        self.store.update_order(sell["id"], requote_count=1)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if not await self._sleep_interruptible(job, 0.2):
+                        break
+                    continue
+                # Patience window expired while holding top-of-book without being undercut
+                break
+
+        # Phase 2: Safety closeout fallback (live bid limit -> market) so no filled buy is ever stranded
+        fallback_plan = [("limit", False), ("limit", False), ("limit", False), ("market", False), ("market", False)]
+        for kind, is_maker in fallback_plan:
+            if dust(remaining) or job.shutdown_requested or reconciled_empty:
+                break
+            q = await _next_sell_qty()
+            if q is None:
+                break
             try:
-                sell = await self.place(sym, "sell", kind, qty=q, source="auto", closing=True, post_only=is_maker)
+                sell = await self.place(sym, "sell", kind, qty=q, source="auto", closing=True, post_only=False)
                 if sell.get("inventory_skew") is not None:
                     job.last_skew = sell["inventory_skew"]
             except TradeError as exc:
                 err = str(exc)
-                log.warning("auto sell %s(maker=%s) %s failed: %s", kind, is_maker, sym, err)
+                log.warning("auto sell %s(maker=False) %s failed: %s", kind, sym, err)
                 if "Insufficient " in err:
                     _, avail_now = await sell_qty()
                     if avail_now is not None and (avail_now <= 0 or dust(avail_now)):
@@ -1984,13 +2152,9 @@ class Engine:
                         else:
                             reconciled_empty = True
                         break
-                await asyncio.sleep(1 if is_maker else 2)
+                await asyncio.sleep(2)
                 continue
-            if is_maker:
-                cur, _ = await self._wait_fill_or_drift(
-                    job, sell["id"], sym, "sell", sell["price"], self.maker_requote_sec, requote_on_drift=True)
-            else:
-                cur = await self._wait_fill(None, sell["id"], self.fill_timeout if kind == "limit" else max(self.fill_timeout, 30))
+            cur = await self._wait_fill(None, sell["id"], self.fill_timeout if kind == "limit" else max(self.fill_timeout, 30))
             if cur and cur["status"] not in FINAL:
                 try:
                     cur = await self.cancel(sell["id"])
@@ -1999,13 +2163,7 @@ class Engine:
                     cur = await self.get_order(sell["id"]) or cur
             if cur and cur["status"] in ("failed", "canceled") and cur["filled_qty"] <= 0:
                 err = err or f"{kind} sell {cur['status']}"
-                if is_maker and cur["status"] == "canceled":
-                    sell_requotes += 1
-                    try:
-                        self.store.update_order(sell["id"], requote_count=1)
-                    except Exception:  # noqa: BLE001
-                        pass
-            take(cur, "maker limit" if is_maker else kind)
+            take(cur, kind)
         if filled_total <= 0:
             job.position_qty = D(0) if reconciled_empty else qty
             return None, err or "sell order did not fill"
