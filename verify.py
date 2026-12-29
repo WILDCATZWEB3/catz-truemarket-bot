@@ -4640,6 +4640,269 @@ async def test_order_limit_500_and_buy_buttons() -> None:
         st.close()
 
 
+async def test_maker_activity_patience_and_restart_recovery():
+    print("\n=== 26. Maker activity rotation, longer patience, partial fills and restart recovery ===")
+    import shutil
+    from unittest.mock import patch
+    from handoff import DeploymentLock
+
+    original_sleep = asyncio.sleep
+    tmp = tempfile.mkdtemp(prefix="tm-maker-flow-")
+
+    class Client:
+        has_key = True
+        _shared = None
+
+        def __init__(self):
+            self.books = {}
+            self.remote = {}
+            self.created = []
+            self.canceled = []
+            self.hold_cancel = set()
+            self.cash = D("1000")
+            self.holdings = {}
+
+        async def arena_assets(self):
+            return {s: {"id": s, "symbol": s, "tradeable": True, "order_types": ["limit", "market"]}
+                    for s in self.books}
+
+        async def book(self, symbol, **kw):
+            return dict(self.books[symbol]) if symbol in self.books else None
+
+        async def price(self, symbol, **kw):
+            b = self.books[symbol]
+            return {"last": (b["bid"] + b["ask"]) / 2, "change_24h_pct": D(0)}
+
+        async def balances(self):
+            return [{"symbol": "USDC", "available": str(self.cash)}] + [
+                {"symbol": s, "available": str(q)} for s, q in self.holdings.items()]
+
+        async def get_order(self, oid):
+            return dict(self.remote[oid])
+
+        async def cancel_order(self, oid):
+            self.canceled.append(oid)
+            if oid not in self.hold_cancel:
+                self.remote[oid]["status"] = "canceled"
+            return {}
+
+        async def create_order(self, body):
+            oid = f"new-{len(self.created) + 1}"
+            self.created.append(dict(body))
+            self.remote[oid] = {"status": "active", "executed_qty": "0"}
+            return {"order_id": oid, "payloads": []}
+
+        async def close(self):
+            pass
+
+    def book(bid, ask, age, **extra):
+        return {"bid": D(bid), "ask": D(ask), "bid_size": D("0.1"), "ask_size": D("0.1"),
+                "last_trade": D(bid), "received_at": time.time(), "activity_known": True,
+                "last_trade_at": time.time() - age if age is not None else None, **extra}
+
+    try:
+        # Actual public feed fields: preserve trade time even when quotes keep changing.
+        ws = TrueMarketsClient()
+        try:
+            old_ns = str(int((time.time() - 7200) * 1e9))
+            msg = {"channel": "EBBO", "update": "SNAPSHOT", "data": {"symbol": "QQQ-USDC", "info": {
+                "last_trade": {"price": "680", "qty": "0.02", "timestamp": old_ns},
+                "best_bid": {"price": "680", "qty": "0.1"},
+                "best_ask": {"price": "680.001", "qty": "0.1"}}}}
+            ws._ingest_ebbo(json.dumps(msg))
+            b = ws._with_activity("QQQ", ws._bbo["QQQ"])
+            check("EBBO preserves last trade timestamp and ignores old trades for activity",
+                  b["activity_known"] and abs((time.time() - b["last_trade_at"]) - 7200) < 2
+                  and b["recent_trades"] == 0)
+            trade = {"channel": "TRADE", "update": "UPDATE", "data": {
+                "match_id": "m1", "taking_side": "SELL", "symbol": "QQQ-USDC",
+                "info": {"price": "680", "qty": "0.05", "timestamp": "0"}}}
+            ws._ingest_ebbo(json.dumps(trade))
+            ws._ingest_ebbo(json.dumps(trade))
+            msg["update"] = "UPDATE"
+            ws._ingest_ebbo(json.dumps(msg))
+            b = ws._with_activity("QQQ", ws._bbo["QQQ"])
+            check("public seller trades are counted once and stale EBBO does not erase recent trade",
+                  b["recent_trades"] == 1 and b["recent_sell_usd"] == D("34")
+                  and time.time() - b["last_trade_at"] < 2, str(b))
+        finally:
+            await ws.close()
+
+        c = Client()
+        c.books = {
+            "QQQ": book("680", "680.001", 7200),
+            "SPY": book("740", "741.5", 10),
+            "AAPLC": book("343", "343.001", 30, recent_trades=5, recent_sell_usd=D("100")),
+            "AMDC": book("485", "485.003", 400),
+            "NVDA": book("142", "142.001", None),
+        }
+        st = Store(os.path.join(tmp, "rank.db"))
+        e = Engine(c, st, dry_run_default=True)
+        ranked = await e.scan_top_arena_pairs(top_n=5, strategy="maker")
+        check("maker rotation selects recent seller activity and excludes stale or wide books",
+              [r["symbol"] for r in ranked] == ["AAPLC", "AMDC"], str([(r["symbol"], r["score"]) for r in ranked]))
+        markets = await e.scan_arena_markets()
+        check("markets maker ranking agrees with rotation on active pairs",
+              markets[0]["symbol"] == "AAPLC", str([r["symbol"] for r in markets]))
+
+        # Live paper-independent timing: saved balanced preset must not keep the old 50-second limit.
+        e.apply_preset("balanced")
+        import engine as engine_module
+        with patch.object(engine_module, "is_us_market_hours", return_value=True):
+            check("balanced maker patience is 180s buy and 120s sell during US hours",
+                  e.maker_patience("buy") == 180 and e.maker_patience("sell") == 120)
+        with patch.object(engine_module, "is_us_market_hours", return_value=False):
+            check("balanced maker patience is 300s buy and 180s sell outside US hours",
+                  e.maker_patience("buy") == 300 and e.maker_patience("sell") == 180)
+            e.apply_preset("fast")
+            check("fast preset still gives maker orders at least two minutes off-hours",
+                  e.maker_patience("buy") == 180 and e.maker_patience("sell") == 120)
+
+        # When every market is inactive, wait without submitting an order.
+        for s in c.books:
+            c.books[s]["last_trade_at"] = time.time() - 7200
+        waiting = await e.auto_start_rotate(D("10"), delay_sec=0, top_n=3, max_cycles=1, strategy="maker")
+        await asyncio.sleep(0.08)
+        check("maker rotation waits without placing orders when no market is suitable",
+              waiting.state == "waiting for active maker market" and not st.list_orders(mode="dry"))
+        await e.auto_stop()
+
+        def live_engine(name):
+            cl = Client()
+            cl.books = {"QQQ": book("680", "680.001", 10), "AAPLC": book("343", "343.001", 10)}
+            root = Store(os.path.join(tmp, name + ".db"))
+            user = root.for_user(123)
+            user.set_setting("mode", "live")
+            en = Engine(cl, user, dry_run_default=True, poll_interval=0.01,
+                        maker_requote_sec=0.03, maker_max_requotes=1, maker_fallback_taker=False)
+            return en, cl, user
+
+        def seed(en, cl, user, oid, symbol, side, qty, filled, source="auto"):
+            px = "680" if symbol == "QQQ" else "343"
+            user.insert_order(id=oid, mode="live", symbol=symbol, side=side, type="limit",
+                              price=px, qty=qty, filled_qty="0", status="active", source=source, note="rested")
+            cl.remote[oid] = {"status": "active", "executed_qty": filled,
+                              "executed_vwap": px if D(filled) > 0 else None}
+
+        en, cl, user = live_engine("recover")
+        seed(en, cl, user, "orphan-qqq", "QQQ", "buy", "0.073", "0.072")
+        seed(en, cl, user, "orphan-aapl", "AAPLC", "buy", "0.02", "0.02")
+        seed(en, cl, user, "manual-qqq", "QQQ", "buy", "0.01", "0", source="manual")
+        j = AutoJob("ROTATE", D("50"), 0, 1, strategy="maker", rotate=True, current_symbol="AAPLC")
+        en.jobs[j.symbol] = j
+        await en._recover_auto_orders(j)
+        ledger = en._auto_ledger()
+        check("restart recovery cancels leftover automatic buys but leaves manual orders",
+              set(cl.canceled) == {"orphan-qqq", "orphan-aapl"} and cl.remote["manual-qqq"]["status"] == "active")
+        all_positions = {j.current_symbol: j.position_qty}
+        for v in ledger.values():
+            if v.get("queued"):
+                all_positions[v["symbol"]] = D(v["qty"])
+        check("restart recovery retains filled inventory across multiple symbols",
+              all_positions == {"QQQ": D("0.072"), "AAPLC": D("0.02")}, str(all_positions))
+        qty_before = j.position_qty
+        # Reload persisted state to simulate another restart before selling.
+        row = user.get_auto_loops()[0]
+        j2 = AutoJob("ROTATE", D("50"), 0, 1, strategy="maker", rotate=True,
+                     current_symbol=row["current_symbol"], position_qty=D(row["position_qty"]),
+                     buy_price=D(row["buy_price"]))
+        await en._recover_auto_orders(j2)
+        check("repeated recovery does not double-count recovered inventory",
+              j2.position_qty == qty_before and j2.current_symbol == j.current_symbol)
+
+        en2, cl2, user2 = live_engine("sell")
+        seed(en2, cl2, user2, "old-sell", "QQQ", "sell", "0.05", "0.02")
+        js = AutoJob("QQQ", D("50"), 0, 1, strategy="maker", position_qty=D("0.05"), buy_price=D("680"))
+        await en2._recover_auto_orders(js)
+        check("restart recovery subtracts an earlier partial sell from the saved position",
+              js.position_qty == D("0.03") and cl2.remote["old-sell"]["status"] == "canceled")
+
+        en3, cl3, user3 = live_engine("blocked")
+        seed(en3, cl3, user3, "stuck", "QQQ", "buy", "0.02", "0")
+        cl3.hold_cancel.add("stuck")
+        with patch("engine.asyncio.sleep", new=lambda *_: original_sleep(0)):
+            job3 = await en3.auto_start_rotate(D("10"), delay_sec=0, max_cycles=1, strategy="maker")
+            await asyncio.wait_for(job3.task, timeout=3)
+        check("unconfirmed leftover cancellation stops loop before another buy",
+              not cl3.created and "stuck" in en3._auto_ledger() and bool(job3.last_error),
+              f"created={cl3.created} error={job3.last_error}")
+
+        # End-to-end: recovered buy closes first, using a passive maker sell.
+        en4, cl4, user4 = live_engine("cycle")
+        seed(en4, cl4, user4, "recover-me", "QQQ", "buy", "0.073", "0.072")
+        cl4.holdings["QQQ"] = D("0.072")
+        original_get = cl4.get_order
+
+        async def fill_new(oid):
+            if oid.startswith("new-") and cl4.remote[oid]["status"] == "active":
+                body = cl4.created[int(oid.split("-")[1]) - 1]
+                cl4.remote[oid] = {"status": "complete", "executed_qty": body["qty"], "executed_vwap": body["price"]}
+                if body["side"] == "sell":
+                    cl4.holdings[body["asset_id"]] = D(0)
+            return await original_get(oid)
+
+        cl4.get_order = fill_new
+        job4 = await en4.auto_start_rotate(D("50"), delay_sec=0, max_cycles=1, strategy="maker")
+        await asyncio.wait_for(job4.task, timeout=3)
+        check("recovered QQQ position is sold as maker before any new buy",
+              len(cl4.created) == 1 and cl4.created[0]["side"] == "sell"
+              and cl4.created[0]["qty"] == "0.072" and D(cl4.created[0]["price"]) == D("680.001")
+              and not en4._auto_ledger(), str(cl4.created))
+
+        # New live buy is tracked immediately; a partial fill ends the wait and keeps maker pricing.
+        en5, cl5, user5 = live_engine("partial")
+        async def no_sync(**kw):
+            return True
+        en5.sync_live_fills = no_sync
+        en5.maker_requote_sec = 5.0
+        en5.maker_max_requotes = 1
+        original_wait = en5._wait_fill_or_drift
+
+        async def partial_wait(job, oid, symbol, side, quoted_px, timeout, **kw):
+            cl5.remote[oid] = {"status": "active", "executed_qty": "0.010", "executed_vwap": str(quoted_px)}
+            kw["partial_grace"] = 0.0
+            return await original_wait(job, oid, symbol, side, quoted_px, timeout, **kw)
+
+        en5._wait_fill_or_drift = partial_wait
+        j5 = AutoJob("QQQ", D("25"), 0, 1, strategy="maker")
+        token = engine_module._AUTO_JOB.set(j5)
+        try:
+            result, why = await asyncio.wait_for(en5._auto_buy(j5), timeout=3)
+        finally:
+            engine_module._AUTO_JOB.reset(token)
+        check("partial maker buy cancels remainder promptly and retains filled amount for selling",
+              result is not None and result["filled_qty"] == D("0.010") and why is None
+              and len(cl5.created) == 1 and D(cl5.created[0]["price"]) == D("680")
+              and "new-1" in cl5.canceled and "new-1" in en5._auto_ledger(),
+              f"result={result} why={why} created={cl5.created}")
+
+        # Deployment lock waits for the old process and releases its dedicated connection.
+        class Cursor:
+            def __init__(self, conn): self.conn = conn
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def execute(self, sql, params): pass
+            def fetchone(self):
+                self.conn.attempts += 1
+                return (self.conn.attempts >= 3,)
+        class Conn:
+            attempts = 0
+            closed = False
+            def cursor(self): return Cursor(self)
+            def close(self): self.closed = True
+        class FakeStore:
+            pg_schema = "truemarket"
+            class conn: _url = "unused"
+        conn = Conn()
+        lock = DeploymentLock(FakeStore(), connect_fn=lambda _: conn)
+        await lock.acquire(timeout=1, interval=0.001)
+        waited = conn.attempts == 3 and not conn.closed
+        lock.release()
+        check("deployment waits for previous instance and releases lock on shutdown", waited and conn.closed)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 async def main() -> int:
     test_rules()
     client = TrueMarketsClient(None)
@@ -4671,6 +4934,7 @@ async def main() -> int:
     await test_batched_live_fill_sync()
     await test_maker_fill_reliability()
     await test_order_limit_500_and_buy_buttons()
+    await test_maker_activity_patience_and_restart_recovery()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     print(f"\n==== {passed}/{len(RESULTS)} checks passed ====")
     for n, ok, d in RESULTS:

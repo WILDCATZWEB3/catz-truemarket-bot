@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+from collections import deque
 import logging
 import time
 from decimal import Decimal
@@ -45,6 +47,9 @@ class TrueMarketsClient:
         self._price_cache: dict[str, tuple[float, dict]] = {}
         # Latest CeFi top-of-book per symbol (e.g. "TSLAC"), from the public BBO stream.
         self._bbo: dict[str, dict] = {}
+        self._trade_history: dict[str, deque] = {}
+        self._trade_ids: deque = deque(maxlen=2000)
+        self._trade_id_set: set[str] = set()
         self._bbo_task: asyncio.Task | None = None
         self._bbo_seen = asyncio.Event()
         self._bbo_connected = False
@@ -82,7 +87,7 @@ class TrueMarketsClient:
             try:
                 async with websockets.connect(url, open_timeout=10, ping_interval=20, ping_timeout=20,
                                               close_timeout=5, max_size=4_000_000) as ws:
-                    await ws.send(json.dumps({"type": "SUBSCRIBE_NO_AUTH", "channels": ["EBBO", "HEARTBEAT"],
+                    await ws.send(json.dumps({"type": "SUBSCRIBE_NO_AUTH", "channels": ["EBBO", "TRADE", "HEARTBEAT"],
                                               "item_names": items, "timestamp": str(int(time.time()))}))
                     log.info("CeFi EBBO websocket connected (%d books)", len(items))
                     backoff = 1.0
@@ -118,6 +123,9 @@ class TrueMarketsClient:
             if x.get("status") == "ERROR":
                 log.warning("CeFi EBBO subscription error: %s", str(x.get("message"))[:200])
             return
+        if x.get("channel") == "TRADE":
+            self._ingest_public_trade(x)
+            return
         if x.get("channel") != "EBBO" or x.get("update") not in ("SNAPSHOT", "UPDATE"):
             return
         d = x.get("data") or {}
@@ -135,6 +143,38 @@ class TrueMarketsClient:
         info = d.get("info") or {}
         bb = info.get("best_bid") or {}
         ba = info.get("best_ask") or {}
+        lt = info.get("last_trade") or {}
+        last_at = None
+        try:
+            raw_ts = float(lt.get("timestamp") or 0)
+            if raw_ts > 1e17:
+                raw_ts /= 1e9
+            elif raw_ts > 1e14:
+                raw_ts /= 1e6
+            elif raw_ts > 1e11:
+                raw_ts /= 1e3
+            if math.isfinite(raw_ts) and raw_ts > 0:
+                last_at = raw_ts
+        except (TypeError, ValueError, OverflowError):
+            pass
+        hist = self._trade_history.setdefault(sym, deque(maxlen=500))
+        now = time.time()
+        while hist and now - hist[0][0] > 1800:
+            hist.popleft()
+        if last_at is not None and now - last_at <= 1800:
+            # EBBO can omit intermediate trades; the separate TRADE feed records each match.
+            if not any(abs(h[0] - last_at) < 0.000001 for h in hist):
+                ebbo_seen = getattr(self, "_ebbo_last", None)
+                if ebbo_seen is None:
+                    ebbo_seen = self._ebbo_last = {}
+                if ebbo_seen.get(sym) != last_at:
+                    ebbo_seen[sym] = last_at
+                    self._add_trade(sym, last_at, None, dec(lt.get("price")), dec(lt.get("qty") or lt.get("quantity")), "ebbo")
+
+        previous = self._bbo.get(sym) or {}
+        previous_at = previous.get("last_trade_at")
+        if previous_at and (last_at is None or previous_at > last_at):
+            last_at = previous_at
         self._bbo[sym] = {
             "bid": dec(bb.get("price")),
             "ask": dec(ba.get("price")),
@@ -143,10 +183,66 @@ class TrueMarketsClient:
             "last_trade": dec((info.get("last_trade") or {}).get("price")),
             "received_at": time.time(),
             "event_timestamp": info.get("last_update"),
+            "activity_known": "last_trade" in info or bool(self._trade_history.get(sym)),
+            "last_trade_at": last_at,
         }
         self._bbo_connected = True
         ev, self._bbo_seen = self._bbo_seen, asyncio.Event()
         ev.set()
+
+    def _add_trade(self, sym: str, ts: float, side: str | None, price, qty, source: str) -> None:
+        hist = self._trade_history.setdefault(sym, deque(maxlen=500))
+        while hist and time.time() - hist[0][0] > 1800:
+            hist.popleft()
+        entry = (ts, side, price, qty, source)
+        hist.append(entry)
+
+    def _ingest_public_trade(self, x: dict) -> None:
+        d = x.get("data") or {}
+        if not isinstance(d, dict):
+            return
+        sym = str(d.get("symbol", "")).upper().split("-")[0]
+        if not sym or x.get("update") != "UPDATE":
+            return
+        info = d.get("info") or {}
+        try:
+            px, qty = Decimal(str(info.get("price") or 0)), Decimal(str(info.get("qty") or 0))
+            if not px.is_finite() or not qty.is_finite() or px <= 0 or qty <= 0:
+                return
+        except (ArithmeticError, ValueError):
+            return
+        mid = str(d.get("match_id") or "")
+        if mid:
+            if mid in self._trade_id_set:
+                return
+            if len(self._trade_ids) == self._trade_ids.maxlen:
+                self._trade_id_set.discard(self._trade_ids[0])
+            self._trade_ids.append(mid)
+            self._trade_id_set.add(mid)
+        now = time.time()
+        side = str(d.get("taking_side") or "").upper()
+        # Public trade timestamps can be zero; use receipt time in that case.
+        hist = self._trade_history.setdefault(sym, deque(maxlen=500))
+        for i in range(len(hist) - 1, -1, -1):
+            h = hist[i]
+            if h[4] == "ebbo" and h[2] == px and (h[3] == qty or h[3] is None) and abs(now - h[0]) <= 5:
+                del hist[i]
+                break
+        self._add_trade(sym, now, side if side in ("BUY", "SELL") else None, px, qty, "trade")
+        b = self._bbo.get(sym)
+        if b is not None:
+            b["last_trade"] = px
+            b["last_trade_at"] = now
+            b["activity_known"] = True
+
+    def _with_activity(self, sym: str, q: dict) -> dict:
+        out = dict(q)
+        now = time.time()
+        hist = [h for h in self._trade_history.get(sym, ()) if now - h[0] <= 900]
+        out["recent_trades"] = len(hist)
+        out["recent_sell_usd"] = sum((h[2] * h[3] for h in hist if h[1] == "SELL" and h[2] and h[3]), Decimal(0))
+        out["recent_buy_usd"] = sum((h[2] * h[3] for h in hist if h[1] == "BUY" and h[2] and h[3]), Decimal(0))
+        return out
 
     def _ingest_bbo(self, payload: str) -> None:
         """Backwards-compatible ingest for SSE-style BBO payloads."""
@@ -193,7 +289,7 @@ class TrueMarketsClient:
                     return None  # exchange snapshot says the book is empty
                 fresh = time.time() - q["received_at"] <= max_age
                 if fresh or getattr(self, "_bbo_connected", False):
-                    return dict(q)
+                    return self._with_activity(symbol, q)
             remaining = deadline - time.time()
             if remaining <= 0:
                 return dict(q) if q and (q["bid"] or q["ask"]) else None

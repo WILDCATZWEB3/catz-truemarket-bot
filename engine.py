@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import json
 import logging
+import math
 import os
 import sqlite3
 import time
@@ -27,6 +30,9 @@ FINAL = {"complete", "canceled", "failed"}
 AUTO_STRATEGIES = ("maker", "taker")
 ROTATE_SYMBOL = "ROTATE"
 MAX_CONSECUTIVE_API_ERRORS = 3
+MAKER_ROTATE_MAX_SPREAD_BPS = D("10")
+MAKER_ROTATE_MAX_TRADE_AGE = 3600.0
+_AUTO_JOB: contextvars.ContextVar = contextvars.ContextVar("truemarket_auto_job", default=None)
 
 STRATEGY_PRESETS: dict[str, dict] = {
     "safe": {
@@ -132,6 +138,44 @@ def arena_points(symbol: str, notional: Decimal, liquidity: str) -> Decimal:
     return D(notional) * base * mult
 
 
+def maker_activity(book: dict | None, now: float | None = None) -> dict:
+    """Activity based on exchange trades, not on quote updates (our own orders also move quotes)."""
+    now = time.time() if now is None else now
+    b = book or {}
+    known = bool(b.get("activity_known"))
+    at = b.get("last_trade_at")
+    age = max(0.0, now - float(at)) if at else None
+    if not known and age is None:
+        return {"known": False, "age": None, "bonus": 0.0, "tier": 0}
+    if age is None:
+        tier, bonus = 0, 0.0
+    elif age <= 120:
+        tier, bonus = 4, 2400.0
+    elif age <= 300:
+        tier, bonus = 3, 1800.0
+    elif age <= 900:
+        tier, bonus = 2, 1200.0
+    elif age <= MAKER_ROTATE_MAX_TRADE_AGE:
+        tier, bonus = 1, 400.0
+    else:
+        tier, bonus = 0, 0.0
+    count = int(b.get("recent_trades") or 0)
+    sellers = float(b.get("recent_sell_usd") or 0)
+    buyers = float(b.get("recent_buy_usd") or 0)
+    bonus += min(300.0, 40.0 * count)
+    if sellers > 0:
+        bonus += min(180.0, 60.0 * math.log10(1.0 + sellers / 10.0))
+    if buyers > 0:
+        bonus += min(120.0, 40.0 * math.log10(1.0 + buyers / 10.0))
+    bid = b.get("bid")
+    size = b.get("bid_size")
+    ask = b.get("ask")
+    if bid and size and ask and D(ask) - D(bid) < 2 * rules.bucket_for(D(bid)).tick:
+        # A new buy joins behind every existing order when the spread cannot be improved.
+        bonus -= min(250.0, float(D(bid) * D(size)) / 4.0)
+    return {"known": True, "age": age, "bonus": bonus, "tier": tier}
+
+
 @dataclass
 class AutoJob:
     symbol: str
@@ -157,6 +201,10 @@ class AutoJob:
     rotate_index: int = 0
     last_scan_at: float = 0.0
     last_skew: dict | None = None
+    unfilled_pairs: dict[str, int] = field(default_factory=dict)
+    last_unfilled_symbol: str | None = None
+    last_wait_notice: float = 0.0
+    recovered_positions: list[dict] = field(default_factory=list)
 
 
 class Engine:
@@ -1057,6 +1105,17 @@ class Engine:
         self.store.insert_order(id=oid, mode="live", symbol=symbol, side=side, type=order_type,
                                 price=fmt(px) if px is not None else None, qty=fmt(qty), status="pending",
                                 source=source)
+        active_job = _AUTO_JOB.get()
+        if source == "auto" and active_job is not None:
+            try:
+                ledger = self._auto_ledger()
+                ledger[str(oid)] = {"job": active_job.symbol, "symbol": symbol, "side": side}
+                self._save_auto_ledger(ledger)
+            except Exception as exc:
+                # The signed order has not been executed unless no signature was required.
+                if payloads:
+                    self.store.update_order(oid, status="failed", note="Could not persist auto order")
+                raise TradeError("Could not persist automatic order tracking; stopped for safety.") from exc
         if payloads:
             try:
                 await self.client.execute_order(oid, self.client.sign_payloads(payloads))
@@ -1347,6 +1406,7 @@ class Engine:
                 tick = rules.bucket_for(ask).tick
                 spread_ticks = int(((ask - bid) / tick).to_integral_value())
 
+            activity = maker_activity(book, now)
             maker_score = 0.0
             if tradeable and bid and ask and spread_bps is not None and spread_bps <= D("500"):
                 rec = float((book or {}).get("received_at") or 0.0)
@@ -1359,6 +1419,12 @@ class Engine:
                 improve_bonus = 150.0 if (spread_ticks is not None and spread_ticks >= 2 and spread_bps <= D("5")) else 0.0
                 wide_mult = 0.5 if spread_bps > D("15") else 1.0
                 maker_score = (1000.0 / (1.0 + float(spread_bps)) + improve_bonus + fresh_bonus + has_trade_bonus + mult_bonus + depth_bonus) * wide_mult
+                if activity["known"]:
+                    maker_score = max(0.01, maker_score + activity["bonus"])
+                    if activity["tier"] == 0:
+                        maker_score *= 0.1
+                    if spread_bps > MAKER_ROTATE_MAX_SPREAD_BPS:
+                        maker_score *= 0.2
 
             return {
                 "symbol": sym,
@@ -1373,6 +1439,7 @@ class Engine:
                 "ask_size": ask_sz,
                 "depth_usd": depth_usd,
                 "last_trade": last_trade,
+                "last_trade_age_sec": activity["age"],
                 "change_24h_pct": change_24h,
                 "source": source,
                 "maker_score": maker_score,
@@ -1409,7 +1476,8 @@ class Engine:
             ))
         return rows
 
-    async def scan_top_arena_pairs(self, top_n: int = 3, max_spread_bps: Decimal = D("500")) -> list[dict]:
+    async def scan_top_arena_pairs(self, top_n: int = 3, max_spread_bps: Decimal = D("500"),
+                                   strategy: str | None = None) -> list[dict]:
         """Scan live True Markets Arena orderbooks across the 20 pairs and rank by spread quality & activity."""
         top_n = max(1, min(int(top_n), len(ARENA_SYMBOLS)))
         assets = await self.client.arena_assets()
@@ -1444,8 +1512,14 @@ class Engine:
             spread_ticks = int(((ask - bid) / tick).to_integral_value())
             improve_bonus = 150.0 if (spread_ticks >= 2 and spread_bps <= D("5")) else 0.0
             wide_mult = 0.5 if spread_bps > D("15") else 1.0
+            activity = maker_activity(book, now)
+            if strategy == "maker" and activity["known"]:
+                if spread_bps > MAKER_ROTATE_MAX_SPREAD_BPS or activity["tier"] == 0:
+                    return None
             # Higher score = tighter spread + #1 priority improvability + fresher/more active book (penalize wide spreads)
             score = (1000.0 / (1.0 + float(spread_bps)) + improve_bonus + fresh_bonus + has_trade_bonus + mult_bonus) * wide_mult
+            if strategy == "maker" and activity["known"]:
+                score = max(0.01, score + activity["bonus"])
             return {
                 "symbol": sym,
                 "bid": bid,
@@ -1455,6 +1529,8 @@ class Engine:
                 "spread_ticks": spread_ticks,
                 "age_sec": age_sec,
                 "last_trade": book.get("last_trade"),
+                "last_trade_age_sec": activity["age"],
+                "recent_trades": int(book.get("recent_trades") or 0),
                 "score": score,
             }
 
@@ -1480,8 +1556,18 @@ class Engine:
             raise TradeError("strategy must be 'maker' or 'taker'")
         if ROTATE_SYMBOL in self.jobs and self.jobs[ROTATE_SYMBOL].task and not self.jobs[ROTATE_SYMBOL].task.done():
             raise TradeError("Auto-Rotate loop is already running.")
-        ranked = await self.scan_top_arena_pairs(top_n=top_n)
+        if strat == "maker":
+            ranked = await self.scan_top_arena_pairs(top_n=top_n, strategy="maker")
+        else:
+            ranked = await self.scan_top_arena_pairs(top_n=top_n)
         pairs = [r["symbol"] for r in ranked]
+        maker_waiting = False
+        if not pairs and strat == "maker" and not (position_qty > 0) and not current_symbol:
+            # Keep an active, flat loop waiting if every book is currently stale or wide.
+            any_book = await self.scan_top_arena_pairs(top_n=top_n)
+            if any_book:
+                pairs = [any_book[0]["symbol"]]
+                maker_waiting = True
         if not pairs and current_symbol:
             pairs = [current_symbol.upper()]
         if not pairs:
@@ -1493,12 +1579,174 @@ class Engine:
             strategy=strat, cycles_done=int(cycles_done),
             position_qty=D(position_qty), buy_price=D(buy_price) if buy_price is not None else None,
             rotate=True, rotate_top_n=top_n, rotate_pairs=pairs, current_symbol=cur_sym,
-            rotate_index=0, last_scan_at=time.time(),
+            rotate_index=1 if maker_waiting else 0, last_scan_at=0.0 if maker_waiting else time.time(),
         )
         self.jobs[ROTATE_SYMBOL] = job
         self._persist_job(job, active=1)
         job.task = asyncio.create_task(self._auto_loop(job), name="auto-ROTATE")
         return job
+
+    def _auto_ledger(self) -> dict:
+        raw = self.store.get_setting("auto_order_ledger")
+        if not raw:
+            return {}
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise TradeError("Automatic order tracking data is invalid.")
+        return data
+
+    def _save_auto_ledger(self, data: dict) -> None:
+        self.store.set_setting("auto_order_ledger", json.dumps(data, separators=(",", ":")))
+
+    def _forget_auto_orders(self, job: AutoJob, side: str | None = None, *, unfilled_only: bool = False) -> None:
+        if self.is_dry:
+            return
+        ledger = self._auto_ledger()
+        changed = False
+        for oid, meta in list(ledger.items()):
+            if meta.get("job") != job.symbol or meta.get("queued"):
+                continue
+            if side and meta.get("side") != side:
+                continue
+            o = self.store.get_order(oid)
+            if o and o.get("status") not in FINAL:
+                continue
+            if unfilled_only and (not o or D(o.get("filled_qty") or 0) > 0):
+                continue
+            del ledger[oid]
+            changed = True
+        if changed:
+            self._save_auto_ledger(ledger)
+
+    async def _cancel_confirmed(self, order_id: str) -> dict:
+        cur = await self.refresh_live_order(order_id)
+        if cur["status"] in FINAL:
+            return cur
+        error = None
+        for _ in range(2):
+            try:
+                cur = await self.cancel(order_id)
+            except TradeError as exc:
+                error = exc
+                cur = await self.refresh_live_order(order_id)
+            if cur["status"] in FINAL:
+                return cur
+        raise TradeError(f"Could not confirm cancellation of leftover order {order_id}"
+                         + (f": {error}" if error else "."))
+
+    async def _recover_auto_orders(self, job: AutoJob) -> None:
+        """Cancel leftover automatic orders and attach previously recorded fills before new trading."""
+        if self.is_dry:
+            return
+        ledger = self._auto_ledger()
+        candidates: dict[str, dict] = {
+            oid: dict(meta) for oid, meta in ledger.items() if meta.get("job") == job.symbol
+        }
+        other_jobs = [j for j in self.jobs.values() if j is not job and j.task and not j.task.done()]
+        persisted = self.store.get_auto_loops(active_only=False)
+        # Legacy releases did not keep a ledger; recover only this user's open automatic orders.
+        for o in self.store.list_orders_for_sync():
+            oid = str(o["id"])
+            if oid in ledger or oid in candidates:
+                continue
+            if o.get("mode") != "live" or o.get("source") != "auto" or o.get("status") in FINAL:
+                continue
+            symbol = str(o.get("symbol") or "").upper()
+            if not job.rotate and symbol != job.symbol:
+                continue
+            if job.rotate:
+                dedicated_running = any(not j.rotate and j.symbol == symbol for j in other_jobs)
+                dedicated_saved = any(str(r["symbol"]).upper() == symbol and r.get("active") for r in persisted)
+                if dedicated_running or dedicated_saved:
+                    continue
+            candidates[oid] = {"job": job.symbol, "symbol": symbol, "side": o.get("side"), "legacy": True}
+
+        if not candidates:
+            return
+
+        # Persist legacy discoveries before canceling, so a crash cannot lose their fills.
+        for oid, meta in candidates.items():
+            ledger[oid] = meta
+        self._save_auto_ledger(ledger)
+
+        buys: dict[str, list[tuple[Decimal, Decimal]]] = {}
+        sells: dict[str, Decimal] = {}
+        for oid, meta in candidates.items():
+            if meta.get("queued"):
+                buys.setdefault(str(meta["symbol"]), []).append((D(meta["qty"]), D(meta["price"])))
+                continue
+            cur = await self._cancel_confirmed(oid)
+            fq = D(cur.get("filled_qty") or 0)
+            symbol = str(meta["symbol"]).upper()
+            log.info("recovered auto order %s %s %s status=%s filled=%s", oid, meta["side"], symbol,
+                     cur["status"], fmt(fq))
+            if fq <= 0:
+                continue
+            if meta["side"] == "buy":
+                px = D(cur.get("avg_price") or cur.get("price") or 0)
+                buys.setdefault(symbol, []).append((fq, px))
+            elif meta["side"] == "sell":
+                sells[symbol] = sells.get(symbol, D(0)) + fq
+
+        current = (job.current_symbol or job.symbol) if job.rotate else job.symbol
+        positions: dict[str, dict] = {}
+        if job.position_qty > 0:
+            positions[current] = {"symbol": current, "qty": job.position_qty,
+                                  "price": job.buy_price or D(0)}
+        for symbol, fills in buys.items():
+            qty = sum((f[0] for f in fills), D(0))
+            value = sum((f[0] * f[1] for f in fills), D(0))
+            if symbol in positions:
+                old = positions[symbol]
+                total = old["qty"] + qty
+                if old["price"] > 0 and total > 0:
+                    old["price"] = (old["price"] * old["qty"] + value) / total
+                elif qty > 0:
+                    old["price"] = value / qty
+                old["qty"] = total
+            else:
+                positions[symbol] = {"symbol": symbol, "qty": qty,
+                                     "price": value / qty if qty else D(0)}
+        for symbol, sold in sells.items():
+            if symbol in positions:
+                positions[symbol]["qty"] = max(D(0), positions[symbol]["qty"] - sold)
+
+        remaining = []
+        for item in positions.values():
+            qty, px = item["qty"], item["price"]
+            if qty <= 0:
+                continue
+            if not job.rotate and item["symbol"] != job.symbol:
+                continue
+            remaining.append(item)
+
+        ledger = self._auto_ledger()
+        for oid in candidates:
+            ledger.pop(oid, None)
+
+        job.position_qty = D(0)
+        job.buy_price = None
+        if remaining:
+            first = remaining.pop(0)
+            job.current_symbol = first["symbol"] if job.rotate else job.current_symbol
+            job.position_qty = first["qty"]
+            job.buy_price = first["price"] if first["price"] > 0 else None
+
+        # Additional recovered symbols remain durable and are closed before any new buy.
+        for item in remaining:
+            key = "recovered-" + uuid.uuid4().hex
+            ledger[key] = {"job": job.symbol, "symbol": item["symbol"], "side": "buy",
+                           "queued": True, "qty": fmt(item["qty"]), "price": fmt(item["price"])}
+
+        self._persist_job(job, active=1)
+        self._save_auto_ledger(ledger)
+        details = []
+        if job.position_qty > 0:
+            details.append(f"{fmt(job.position_qty)} {job.current_symbol or job.symbol}")
+        details.extend(f"{fmt(i['qty'])} {i['symbol']}" for i in remaining)
+        if details:
+            await self.say("[LIVE] ♻️ Recovered leftover automatic orders: " + ", ".join(details)
+                           + ". Closing these positions before opening new buys.")
 
     async def resume_persisted_loops(self) -> dict:
         """Restore persisted auto-loop configs/positions after restart without duplicating orders."""
@@ -1590,6 +1838,7 @@ class Engine:
         requote_on_drift: bool = True,
         eff_spread_ticks: int | None = None,
         improved: bool = False,
+    partial_grace: float | None = None,
     ) -> tuple[dict, bool]:
         """Wait for a resting maker order to fill, stopping early only if outbid/undercut or spread opens."""
         end = time.time() + max(0.0, timeout)
@@ -1597,9 +1846,19 @@ class Engine:
         spread_t = self.maker_spread_ticks if eff_spread_ticks is None else max(0, int(eff_spread_ticks))
         cur = await self.get_order(order_id)
         drifted = False
+        partial_since: float | None = None
         while cur and cur["status"] not in FINAL and time.time() < end:
             if self.kill_switch or (job and (job.stop_requested or job.shutdown_requested)):
                 break
+            if partial_grace is not None and side == "buy":
+                fq = D(cur.get("filled_qty") or 0)
+                if fq >= D("0") and fq > 0 and fq * quoted_px >= D("1.00"):
+                    if partial_since is None:
+                        partial_since = time.time()
+                        log.info("maker buy partial fill %s order=%s filled=%s/%s; moving to sell after %.1fs grace",
+                                 symbol, order_id, fmt(fq), fmt(D(cur.get("qty") or 0)), partial_grace)
+                    if time.time() - partial_since >= partial_grace:
+                        break
             if requote_on_drift:
                 try:
                     q = await self.quote(symbol)
@@ -1651,13 +1910,28 @@ class Engine:
             pts = arena_points(symbol, m_share, "maker") + arena_points(symbol, t_share, "taker")
         return m_share, t_share, pts
 
+    def maker_patience(self, side: str = "buy") -> float:
+        """Total time an automatic maker order may rest before it is canceled."""
+        attempts = max(1, self.maker_max_requotes + (1 if side == "buy" else 0))
+        base = max(self.maker_requote_sec, self.maker_requote_sec * attempts)
+        # Accelerated engines used by simulations retain their explicitly shortened clock.
+        if self.maker_requote_sec < 5.0:
+            return base
+        fast = self.maker_requote_sec <= 5.0 and self.maker_max_requotes == 6
+        regular = is_us_market_hours()
+        if side == "buy":
+            minimum = (120.0 if regular else 180.0) if fast else (180.0 if regular else 300.0)
+        else:
+            minimum = (90.0 if regular else 120.0) if fast else (120.0 if regular else 180.0)
+        return max(base, minimum)
+
     async def _auto_buy(self, job: AutoJob) -> tuple[dict | None, str | None]:
         """Place and wait for a cycle buy using the job's strategy ('maker' or 'taker')."""
         sym = job.current_symbol or job.symbol
         buy_requotes = 0
         if job.strategy == "maker":
             attempts = max(1, self.maker_max_requotes + 1)
-            patience_sec = max(self.maker_requote_sec, self.maker_requote_sec * attempts)
+            patience_sec = self.maker_patience("buy")
             deadline = time.time() + patience_sec
             for attempt in range(attempts):
                 if job.stop_requested or job.shutdown_requested or self.kill_switch:
@@ -1677,6 +1951,7 @@ class Engine:
                     requote_on_drift=(attempt + 1 < attempts),
                     eff_spread_ticks=buy.get("maker_eff_spread_ticks"),
                     improved=bool(buy.get("maker_improved")),
+                    partial_grace=min(10.0, max(0.0, self.maker_requote_sec)) if self.maker_requote_sec >= 5.0 else None,
                 )
                 if job.shutdown_requested or self.kill_switch:
                     if cur and cur["status"] not in FINAL:
@@ -1695,6 +1970,18 @@ class Engine:
                         except TradeError as exc:
                             log.warning("cancel maker buy failed: %s", exc)
                             cur = await self.get_order(buy["id"]) or cur
+                if cur is None or cur["status"] not in FINAL:
+                    cur = await self._cancel_confirmed(buy["id"]) if not self.is_dry else cur
+                if cur is None or cur["status"] not in FINAL:
+                    raise TradeError(f"Cancellation of {sym} maker buy {buy['id']} is not confirmed. "
+                                     "Stopped before placing another order; check /orders.")
+                log.info("maker buy ended %s order=%s price=%s filled=%s/%s status=%s reason=%s",
+                         sym, buy["id"], fmt(buy["price"]), fmt(cur["filled_qty"]), fmt(D(buy["qty"])),
+                         cur["status"],
+                         "filled" if cur["status"] == "complete" else
+                         ("stopped" if job.stop_requested else
+                          ("partial fill" if cur["filled_qty"] > 0 else
+                           ("outbid" if drifted else "patience timeout"))))
                 if cur["filled_qty"] > 0:
                     cur["requotes"] = buy_requotes
                     return cur, None
@@ -1743,14 +2030,40 @@ class Engine:
         return cur, None
 
     async def _auto_loop(self, job: AutoJob) -> None:
+        token = _AUTO_JOB.set(job)
+        try:
+            await self._run_auto_loop(job)
+        finally:
+            _AUTO_JOB.reset(token)
+
+    async def _run_auto_loop(self, job: AutoJob) -> None:
         sym = job.current_symbol or job.symbol
         tag = "[DRY] " if self.is_dry else "[LIVE] "
         reason = "stopped"
         alert_kind: str | None = None
         consecutive_api_errors = 0
+        recovery_failed = False
         try:
+            if not self.is_dry:
+                try:
+                    await self._recover_auto_orders(job)
+                except Exception:
+                    recovery_failed = True
+                    raise
             while not job.stop_requested and not job.shutdown_requested and not self.kill_switch:
-                if job.max_cycles and job.cycles_done >= job.max_cycles:
+                if not self.is_dry and job.position_qty <= 0:
+                    ledger = self._auto_ledger()
+                    queued = [(k, v) for k, v in ledger.items()
+                              if v.get("job") == job.symbol and v.get("queued")]
+                    if queued:
+                        key, item = queued.pop(0)
+                        job.current_symbol = item["symbol"] if job.rotate else job.current_symbol
+                        job.position_qty = D(item["qty"])
+                        job.buy_price = D(item["price"]) or None
+                        self._persist_job(job, active=1)
+                        del ledger[key]
+                        self._save_auto_ledger(ledger)
+                if job.max_cycles and job.cycles_done >= job.max_cycles and job.position_qty <= 0:
                     reason = f"completed {job.cycles_done} cycles"
                     break
 
@@ -1783,6 +2096,7 @@ class Engine:
                     job.cycles_done += 1
                     job.buy_price = None
                     self._persist_job(job, active=1)
+                    self._forget_auto_orders(job, "sell")
                     self.store.insert_cycle(mode=self.mode, symbol=sym, buy_order_id=buy_id, sell_order_id=scur["id"],
                                             qty=fmt(filled), buy_price=fmt(buy_px), sell_price=fmt(sell_px), pnl=fmt(pnl),
                                             points=fmt(pts), status="done")
@@ -1798,7 +2112,54 @@ class Engine:
                     continue
 
                 # 0. Multi-pair auto-rotation: refresh ranked pairs periodically and pick next pair
-                if job.rotate:
+                if job.rotate and job.strategy == "maker":
+                    job.state = "scanning pairs"
+                    try:
+                        ranked = await self.scan_top_arena_pairs(top_n=job.rotate_top_n or 3, strategy="maker")
+                        consecutive_api_errors = 0
+                    except TMError as exc:
+                        consecutive_api_errors += 1
+                        if consecutive_api_errors >= MAX_CONSECUTIVE_API_ERRORS:
+                            reason = f"repeated API errors ({exc})"
+                            alert_kind = "api_error"
+                            break
+                        if not await self._sleep_interruptible(job, 2):
+                            break
+                        continue
+                    if not ranked:
+                        job.state = "waiting for active maker market"
+                        if time.time() - job.last_wait_notice >= 600:
+                            job.last_wait_notice = time.time()
+                            await self.say(f"{tag}⏳ Maker rotation is waiting: no pair currently has both recent trades "
+                                           "and a spread of 10 bps or less. No order placed; scanning continues.")
+                        log.info("maker rotation waiting: no eligible pairs")
+                        if not await self._sleep_interruptible(job, 20):
+                            break
+                        continue
+                    # Prefer the strongest market; move between close alternatives after an unfilled attempt.
+                    def rotation_score(r: dict) -> float:
+                        misses = job.unfilled_pairs.get(r["symbol"], 0)
+                        return float(r["score"]) - min(900, misses * 300)
+
+                    ranked = sorted(ranked, key=lambda r: -rotation_score(r))
+                    job.rotate_pairs = [r["symbol"] for r in ranked]
+                    job.last_scan_at = time.time()
+                    # Start with the initially selected symbol if it is still eligible
+                    chosen = ranked[0]
+                    if job.rotate_index == 0 and job.current_symbol in job.rotate_pairs:
+                        first = next(r for r in ranked if r["symbol"] == job.current_symbol)
+                        if rotation_score(first) >= rotation_score(chosen) - 150:
+                            chosen = first
+                    sym = chosen["symbol"]
+                    job.current_symbol = sym
+                    job.rotate_index += 1
+                    age = chosen.get("last_trade_age_sec")
+                    log.info("maker rotation selected %s spread_bps=%.2f score=%.1f last_trade_age=%s recent_trades=%s candidates=%s",
+                             sym, float(chosen["spread_bps"]), rotation_score(chosen),
+                             f"{age:.0f}s" if age is not None else "unknown", chosen.get("recent_trades", 0),
+                             ",".join(job.rotate_pairs))
+                    self._persist_job(job, active=1)
+                elif job.rotate:
                     need_scan = (
                         not job.rotate_pairs
                         or (job.rotate_index > 0 and job.rotate_index % max(1, len(job.rotate_pairs)) == 0)
@@ -1875,7 +2236,14 @@ class Engine:
                     break
 
                 if cur is None:
+                    self._forget_auto_orders(job, "buy", unfilled_only=True)
                     if buy_status == "unfilled":
+                        if job.rotate and job.strategy == "maker":
+                            job.unfilled_pairs[sym] = min(3, job.unfilled_pairs.get(sym, 0) + 1)
+                            job.last_unfilled_symbol = sym
+                            for other in list(job.unfilled_pairs):
+                                if other != sym:
+                                    job.unfilled_pairs[other] = max(0, job.unfilled_pairs[other] - 1)
                         if job.stop_requested or job.shutdown_requested or self.kill_switch:
                             break
                         job.state = "requoting"
@@ -1888,7 +2256,7 @@ class Engine:
                                 if b_now and a_now and m_now and m_now > 0:
                                     sp_bps = ((a_now - b_now) / m_now) * D("10000")
                                     if sp_bps > D("10"):
-                                        notes_parts.append(f"wide spread {sp_bps:.1f} bps — try tighter pairs like SPY/QQQ/AAPLC/NVDAC or /auto rotate")
+                                        notes_parts.append(f"wide spread {sp_bps:.1f} bps — check /markets for recently traded pairs with tight spreads")
                                 if not is_us_market_hours():
                                     notes_parts.append("US equities after-hours (slower maker flow)")
                                 if notes_parts:
@@ -1910,6 +2278,7 @@ class Engine:
                 job.position_qty = filled
                 job.buy_price = buy_px
                 self._persist_job(job, active=1)
+                self._forget_auto_orders(job, "buy")
 
                 if job.shutdown_requested:
                     reason = "shutdown"
@@ -1951,6 +2320,7 @@ class Engine:
                 if job.position_qty == 0:
                     job.buy_price = None
                 self._persist_job(job, active=1)
+                self._forget_auto_orders(job, "sell")
                 cyc_spread_bps = (((sell_px - buy_px) / buy_px) * D("10000")).quantize(D("0.01")) if buy_px > 0 else D(0)
                 cyc_requotes = int(cur.get("requotes") or 0) + int(scur.get("requotes") or 0)
                 self.store.insert_cycle(mode=self.mode, symbol=sym, buy_order_id=cur["id"], sell_order_id=scur["id"],
@@ -1981,7 +2351,10 @@ class Engine:
             await self.say(f"{tag}⚠️ {sym} auto stopped on error: {exc}")
         finally:
             job.state = "stopped"
-            if job.shutdown_requested:
+            if recovery_failed:
+                # Retain the loop for the next restart; do not open new positions.
+                self._persist_job(job, active=1)
+            elif job.shutdown_requested:
                 reason = "shutdown"
                 # Keep active=1 in SQLite so the next startup cleanly resumes this loop / held position.
                 self._persist_job(job, active=1)
@@ -2069,7 +2442,7 @@ class Engine:
         # Phase 1: Maker-First passive sell — preserves queue priority, requotes immediately on undercut
         if job.strategy == "maker" and not job.stop_requested and not self.kill_switch:
             maker_attempts = max(1, self.maker_max_requotes + 1)
-            maker_patience = max(self.maker_requote_sec, self.maker_requote_sec * max(1, self.maker_max_requotes))
+            maker_patience = self.maker_patience("sell")
             maker_deadline = time.time() + maker_patience
             for m_attempt in range(maker_attempts):
                 if dust(remaining) or job.shutdown_requested or job.stop_requested or self.kill_switch:
@@ -2114,6 +2487,8 @@ class Engine:
                         cur = await self.get_order(sell["id"]) or cur
                 if cur and cur["status"] in ("failed", "canceled") and cur["filled_qty"] <= 0:
                     err = err or f"limit sell {cur['status']}"
+                if not self.is_dry and (cur is None or cur["status"] not in FINAL):
+                    cur = await self._cancel_confirmed(sell["id"])
                 take(cur, "maker limit")
                 if dust(remaining):
                     break
@@ -2163,6 +2538,8 @@ class Engine:
                     cur = await self.get_order(sell["id"]) or cur
             if cur and cur["status"] in ("failed", "canceled") and cur["filled_qty"] <= 0:
                 err = err or f"{kind} sell {cur['status']}"
+            if not self.is_dry and (cur is None or cur["status"] not in FINAL) and not job.shutdown_requested:
+                cur = await self._cancel_confirmed(sell["id"])
             take(cur, kind)
         if filled_total <= 0:
             job.position_qty = D(0) if reconciled_empty else qty

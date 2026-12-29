@@ -2654,7 +2654,7 @@ def preset_menu_view(engine: Engine) -> tuple[str, InlineKeyboardMarkup]:
             f"<b>{p['label']}</b>{mark}\n"
             f"• {esc(p['summary'])}\n"
             f"• Order: <b>{usd(p['usd_per_trade'])}</b> (max {usd(p['max_order'])}) · Hold: <b>{delay_label(p['delay_sec'])}</b>\n"
-            f"• Requote: <b>{int(p['maker_requote_sec'])}s</b> (×{p['maker_max_requotes']}) · Offset: <b>{p['maker_spread_ticks']} tick</b>\n"
+            f"• Requotes on book changes (up to {p['maker_max_requotes']}×) · Offset: <b>{p['maker_spread_ticks']} tick</b>\n"
             f"• Daily caps: Vol <b>{usd(p['max_vol'])}</b> · Loss <b>{usd(p['max_loss'])}</b>\n"
         )
     kb = InlineKeyboardMarkup([
@@ -2673,7 +2673,7 @@ def preset_applied_view(engine: Engine, p: dict) -> tuple[str, InlineKeyboardMar
         f"<b>Execution:</b> {strategy_label(p['strategy'])}\n"
         f"<b>Default Order Size:</b> {usd(p['usd_per_trade'])} (Max order: {usd(p['max_order'])})\n"
         f"<b>Hold Delay:</b> {delay_label(p['delay_sec'])}\n"
-        f"<b>Maker Requote:</b> every {int(p['maker_requote_sec'])}s (up to {p['maker_max_requotes']}×)\n"
+        f"<b>Maker Requote:</b> when another order beats the price (up to {p['maker_max_requotes']}×)\n"
         f"<b>Spread Offset:</b> {p['maker_spread_ticks']} tick{'s' if p['maker_spread_ticks'] != 1 else ''}\n"
         f"<b>Daily Volume Cap:</b> {usd(p['max_vol'])}\n"
         f"<b>Daily Loss Limit:</b> {usd(p['max_loss'])}\n\n"
@@ -3914,6 +3914,23 @@ async def restore_persisted_state(application: Application) -> dict:
 
 async def graceful_shutdown(application: Application, timeout: float = 10.0) -> dict:
     """Clean SIGTERM/SIGINT shutdown: stop active loops (preserving state), cancel open orders, flush & close."""
+    if application.bot_data.get("coordinate_deployments") and not application.bot_data.get("deployment_lock"):
+        # This instance never owned trading; do not cancel the active instance's orders.
+        log.info("shutdown before deployment lock acquired; leaving active trading instance untouched")
+        health = application.bot_data.get("health_server")
+        if health is not None:
+            health.shutdown()
+            health.server_close()
+        return {}
+    try:
+        return await _graceful_shutdown(application, timeout=timeout)
+    finally:
+        lock = application.bot_data.pop("deployment_lock", None)
+        if lock is not None:
+            lock.release()
+
+
+async def _graceful_shutdown(application: Application, timeout: float = 10.0) -> dict:
     log.info("graceful shutdown starting...")
     recap_task = application.bot_data.pop("daily_recap_task", None)
     if recap_task is not None and not recap_task.done():
@@ -3994,6 +4011,16 @@ def build_app(token: str, engine: Engine, store: Store) -> Application:
     app.add_error_handler(on_error)
 
     async def post_init(application: Application):
+        if application.bot_data.get("coordinate_deployments"):
+            from handoff import DeploymentLock
+            lock = DeploymentLock(store)
+            await lock.acquire()
+            application.bot_data["deployment_lock"] = lock
+            # The first upgraded process can overlap with a release that did not use this lock.
+            if os.environ.get("RENDER") and store.get_setting("deployment_handoff_v1") != "1":
+                log.info("waiting for legacy bot instance to shut down before first coordinated restore")
+                await asyncio.sleep(20)
+                store.set_setting("deployment_handoff_v1", "1")
         _attach_user_notify(application, engine, owner=True)
         try:
             av = await engine.client.availability()
@@ -4189,6 +4216,7 @@ def main() -> None:
     health = start_health_server(engine)
     app = build_app(token, engine, store)
     app.bot_data["health_server"] = health
+    app.bot_data["coordinate_deployments"] = store.backend == "postgres"
     log.info("starting polling (SIGTERM/SIGINT handled cleanly via post_shutdown)")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
