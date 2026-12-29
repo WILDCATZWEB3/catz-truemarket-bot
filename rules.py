@@ -334,10 +334,10 @@ def skewed_maker_price(
 
 
 MAX_DAILY_VOLUME_CAP = D("30000")
-DEFAULT_QUICK_SIZES: tuple[Decimal, ...] = (D("25"), D("50"), D("100"), D("250"))
+DEFAULT_QUICK_SIZES: tuple[Decimal, ...] = (D("5"), D("10"), D("20"), D("30"), D("50"), D("100"))
 QUICK_SIZE_PRESETS: dict[str, tuple[Decimal, ...]] = {
     "micro": (D("10"), D("25"), D("50"), D("100")),
-    "standard": (D("25"), D("50"), D("100"), D("250")),
+    "standard": DEFAULT_QUICK_SIZES,
     "pro": (D("100"), D("250"), D("500"), D("1000")),
 }
 
@@ -362,7 +362,7 @@ def parse_quick_sizes(
     *,
     min_usd: Decimal = MIN_NOTIONAL,
     max_usd: Decimal = MAX_DAILY_VOLUME_CAP,
-    exact_count: int = 4,
+    exact_count: int | None = None,
 ) -> list[Decimal]:
     """Parse and validate custom quick order-size USD amounts (e.g. '15, 40, 120, 300')."""
     if isinstance(raw, str):
@@ -370,10 +370,13 @@ def parse_quick_sizes(
     elif isinstance(raw, (list, tuple)):
         tokens = [str(t).strip().lstrip("$") for t in raw if str(t).strip()]
     else:
-        raise RuleError("Please enter 4 USD amounts separated by commas, e.g. 15, 40, 120, 300.")
+        raise RuleError("Please enter 4 or 6 USD amounts separated by commas, e.g. 5, 10, 20, 30, 50, 100.")
 
-    if len(tokens) != exact_count:
+    if exact_count is not None and len(tokens) != exact_count:
         raise RuleError(f"Please provide exactly {exact_count} USD amounts (e.g. 15, 40, 120, 300).")
+    if exact_count is None and len(tokens) not in (4, 6):
+        raise RuleError("Please provide 4 or 6 USD amounts (e.g. 5, 10, 20, 30, 50, 100).")
+    count_label = str(exact_count) if exact_count is not None else "4 or 6"
 
     lo = D(min_usd)
     hi = D(max_usd)
@@ -392,7 +395,7 @@ def parse_quick_sizes(
             raise RuleError(f"Each quick size cannot exceed ${fmt(hi)} (got ${fmt(val)}).")
         norm = val.quantize(D("0.01")) if val != val.to_integral_value() else val.to_integral_value()
         if norm in seen:
-            raise RuleError(f"Duplicate quick size amount: ${fmt(norm)}. Please use {exact_count} distinct amounts.")
+            raise RuleError(f"Duplicate quick size amount: ${fmt(norm)}. Please use {count_label} distinct amounts.")
         seen.add(norm)
         out.append(norm)
     out.sort()

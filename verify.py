@@ -233,10 +233,10 @@ async def test_dry_run(client: TrueMarketsClient) -> None:
             check(f"buy blocked for untradeable {blocked[0]}", True, str(exc))
 
     try:
-        await engine.buy(sym, D("500"))
-        check("max_order cap blocks $500 order", False)
+        await engine.buy(sym, D("501"))
+        check("max_order cap blocks $501 order", False)
     except TradeError as exc:
-        check("max_order cap blocks $500 order", "max order" in str(exc), str(exc))
+        check("max_order cap blocks $501 order", "max order" in str(exc), str(exc))
     try:
         await engine.buy(sym, D("0.5"))
         check("$1 minimum blocks tiny order", False)
@@ -268,7 +268,7 @@ async def test_dry_run(client: TrueMarketsClient) -> None:
     check("no leftover position after auto loop", holdings.get(sym, D(0)) == 0)
 
     try:
-        await engine.auto_start(sym, D("100"))
+        await engine.auto_start(sym, D("501"))
         check("auto start above max_order blocked", False)
     except TradeError as exc:
         check("auto start above max_order blocked", "max order" in str(exc), str(exc))
@@ -1457,7 +1457,7 @@ async def test_volume_cap_30k_and_admin_analytics():
     U = st.for_user(5005)
     eng = Engine(TrueMarketsClient(None), U, dry_run_default=True)
     eng.mode = "dry"
-    eng.set_limit("max_order", D("100000"))  # isolate the daily volume cap from the $50 per-order cap
+    eng.set_limit("max_order", D("100000"))  # isolate the daily volume cap from the $500 per-order cap
     check("engine default daily volume cap is $30,000", eng.limits()["max_vol"] == D("30000"), str(eng.limits()))
 
     async def safety_ok(notional):
@@ -3492,7 +3492,7 @@ async def test_settings_hub_and_custom_buttons() -> None:
               and leg_p["active_preset"] == "safe"
               and leg_p["inventory_skew_enabled"] is False
               and leg_p["menu_layout"] == "trader"
-              and leg_p["quick_sizes"] == ["25", "50", "100", "250"]
+              and leg_p["quick_sizes"] == ["5", "10", "20", "30", "50", "100"]
               and leg_p["auto_rotate_top_n"] == 3,
               str(leg_p))
 
@@ -4493,6 +4493,153 @@ async def test_maker_fill_reliability():
     _shutil.rmtree(tmp, ignore_errors=True)
 
 
+async def test_order_limit_500_and_buy_buttons() -> None:
+    print("\n== $500 order limit and six buy-size buttons ==")
+    import bot
+    from engine import DEFAULT_LIMITS, STRATEGY_PRESETS
+    from types import SimpleNamespace as NS
+    from unittest.mock import patch
+
+    sent = []
+
+    class Client:
+        base_url = "https://api.truemarkets.co"
+        has_key = False
+        _shared = None
+        async def arena_assets(self):
+            return {"QQQ": {"id": "a-qqq", "symbol": "QQQ", "tradeable": True, "order_types": ["limit", "market"]}}
+        async def book(self, symbol: str, **kw):
+            return {"bid": D("99.99"), "ask": D("100.00"), "last_trade": D("100.00"), "received_at": time.time()}
+        async def price(self, symbol: str, **kw):
+            return {"last": D("100.00"), "change_24h_pct": D(0)}
+        async def close(self):
+            return None
+
+    class Message:
+        async def reply_text(self, text, reply_markup=None, **kw):
+            sent.append((text, reply_markup))
+
+    def update(data=None):
+        async def answer(*a, **kw):
+            return None
+        async def edit(text, reply_markup=None, **kw):
+            sent.append((text, reply_markup))
+        q = NS(data=data, answer=answer, edit_message_text=edit) if data else None
+        return NS(callback_query=q, effective_message=Message(),
+                  effective_user=NS(id=111), effective_chat=NS(id=111, type="private"))
+
+    async def blocked(amount):
+        try:
+            await eng.buy("QQQ", D(amount))
+        except TradeError as exc:
+            return "max order" in str(exc)
+        return False
+
+    expected = [D(x) for x in ("5", "10", "20", "30", "50", "100")]
+    expected_s = [str(x) for x in expected]
+    with tempfile.TemporaryDirectory(prefix="tmlimits500-") as tmp, patch.dict(os.environ, {"DRY_RUN": "true"}):
+        os.environ.pop("MAX_ORDER_USD", None)
+        db = os.path.join(tmp, "t.db")
+        st = Store(db)
+        client = Client()
+        eng = Engine(client, st.for_user(111), dry_run_default=True)
+        check("default max order is $500", DEFAULT_LIMITS["max_order"] == D("500") and eng.limits()["max_order"] == D("500"))
+        check("raising order limit leaves daily volume and loss defaults unchanged",
+              eng.limits()["max_vol"] == D("30000") and eng.limits()["max_loss"] == D("50"))
+        check("default quick sizes match in storage, rules and settings",
+              eng.quick_sizes() == expected and list(rules.QUICK_SIZE_PRESETS["standard"]) == expected
+              and rules.parse_quick_sizes("$5, $10, $20, $30, $50, $100") == expected)
+
+        kb = bot.symbol_keyboard("QQQ", eng).inline_keyboard
+        check("buy buttons show two rows of three from $5 to $100",
+              [[b.text for b in row] for row in kb[:2]] ==
+              [["Buy $5", "Buy $10", "Buy $20"], ["Buy $30", "Buy $50", "Buy $100"]]
+              and [[b.callback_data for b in row] for row in kb[:2]] ==
+              [[f"b:QQQ:{x}" for x in expected_s[:3]], [f"b:QQQ:{x}" for x in expected_s[3:]]])
+        auto = bot.auto_size_keyboard("QQQ", eng).inline_keyboard
+        rotate = bot.arot_size_keyboard(eng).inline_keyboard
+        check("auto and rotation pickers mirror the six buy sizes",
+              [[b.callback_data for b in row] for row in auto[:2]] ==
+              [[f"as:QQQ:{x}" for x in expected_s[:3]], [f"as:QQQ:{x}" for x in expected_s[3:]]]
+              and [[b.callback_data for b in row] for row in rotate[:2]] ==
+              [[f"arot:s:{x}" for x in expected_s[:3]], [f"arot:s:{x}" for x in expected_s[3:]]])
+
+        st.set_setting("owner_id", "111")
+        app = bot.build_app("123456:TEST-TOKEN-NOT-REAL", eng, st)
+        app.bot_data["engines"] = {111: eng}
+        ctx = NS(args=[], application=app, user_data={})
+        with patch.object(bot, "E", return_value=eng):
+            for amount in expected:
+                before = {o["id"] for o in eng.store.list_orders(mode="dry")}
+                await bot.on_callback(update(f"b:QQQ:{amount}"), ctx)
+                added = [o for o in eng.store.list_orders(mode="dry") if o["id"] not in before]
+                ok = len(added) == 1 and added[0]["side"] == "buy"
+                value = D(added[0]["qty"]) * D(added[0]["price"]) if ok else D(0)
+                check("Buy $" + str(amount) + " callback places a dry-run order", ok and D(1) <= value <= amount,
+                      str(sent[-1][0] if sent else ""))
+            ctx.args = ["QQQ", "500"]
+            before = {o["id"] for o in eng.store.list_orders(mode="dry")}
+            await bot.cmd_buy(update(), ctx)
+            added = [o for o in eng.store.list_orders(mode="dry") if o["id"] not in before]
+            check("manual /buy accepts exactly $500", len(added) == 1 and D(added[0]["qty"]) * D(added[0]["price"]) == D("500"),
+                  str(sent[-1][0] if sent else ""))
+        check("order above $500 is blocked by default", await blocked("501"))
+
+        for key in STRATEGY_PRESETS:
+            eng.apply_preset(key)
+            rows = bot.symbol_keyboard("QQQ", eng).inline_keyboard
+            check(key + " strategy preset keeps $500 max order and all six buy buttons",
+                  eng.limits()["max_order"] == D("500") and [len(r) for r in rows[:2]] == [3, 3])
+
+        maker = await eng.place("QQQ", "buy", "limit", usd_amount=D("500"), post_only=True)
+        check("maker order accepts $500", D(maker["qty"]) * D(maker["price"]) <= D("500"))
+        for o in list(await eng.open_orders()):
+            await eng.cancel(o["id"])
+
+        # Simulate a database written by the previous version.
+        st.conn.execute("DELETE FROM settings WHERE key='migration_max_order_500_buy_sizes_v1'")
+        st.conn.commit()
+        st.set_setting("limit_max_order", "50")
+        st.for_user(111).set_setting("limit_max_order", "50")
+        st.for_user(222).set_setting("limit_max_order", "750")
+        st.for_user(333).set_setting("limit_max_order", "25")
+        st.for_user(111).set_setting("limit_max_loss", "20")
+        st.for_user(111).set_setting("limit_max_vol", "15000")
+        st.set_quick_sizes(111, [25, 50, 100, 250])
+        st.set_quick_sizes(222, [15, 40, 120, 300])
+        st.set_quick_sizes(333, [10, 25, 50, 100])
+        st.close()
+
+        st = Store(db)
+        eng = Engine(client, st.for_user(111), dry_run_default=True)
+        check("migration raises saved global and per-user order limits to $500",
+              st.get_setting("limit_max_order") == "500"
+              and eng.limits()["max_order"] == D("500")
+              and st.for_user(333).get_setting("limit_max_order") == "500")
+        check("migration preserves higher existing order limits",
+              st.for_user(222).get_setting("limit_max_order") == "750")
+        check("migration preserves other daily risk limits",
+              eng.limits()["max_loss"] == D("20") and eng.limits()["max_vol"] == D("15000"))
+        check("migration updates old default buttons and preserves custom buttons",
+              st.get_quick_sizes(111) == expected
+              and st.get_quick_sizes(222) == [D("15"), D("40"), D("120"), D("300")]
+              and st.get_quick_sizes(333) == [D("10"), D("25"), D("50"), D("100")])
+
+        custom = [D(x) for x in ("5", "10", "50", "100", "250", "500")]
+        st.set_quick_sizes(111, custom)
+        eng.set_limit("max_order", D("30"))
+        st.close()
+        st = Store(db)
+        eng = Engine(client, st.for_user(111), dry_run_default=True)
+        check("restart preserves custom six-button settings and later user limits",
+              eng.quick_sizes() == custom and eng.limits()["max_order"] == D("30"))
+        shown = [b.callback_data for row in bot.symbol_keyboard("QQQ", eng).inline_keyboard
+                 for b in row if str(b.callback_data).startswith("b:")]
+        check("user-lowered limits still hide and reject larger orders",
+              shown == ["b:QQQ:5", "b:QQQ:10"] and await blocked("50"))
+        st.close()
+
+
 async def main() -> int:
     test_rules()
     client = TrueMarketsClient(None)
@@ -4523,6 +4670,7 @@ async def main() -> int:
     test_postgres_adapter()
     await test_batched_live_fill_sync()
     await test_maker_fill_reliability()
+    await test_order_limit_500_and_buy_buttons()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     print(f"\n==== {passed}/{len(RESULTS)} checks passed ====")
     for n, ok, d in RESULTS:

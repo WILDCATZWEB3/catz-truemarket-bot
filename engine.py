@@ -22,7 +22,7 @@ log = logging.getLogger("truemarket.engine")
 Notify = Callable[[str], Awaitable[None]]
 AlertNotify = Callable[[str, str, str], Awaitable[None]]  # (kind, symbol, reason)
 
-DEFAULT_LIMITS = {"max_order": D("50"), "max_vol": D("30000"), "max_loss": D("50")}
+DEFAULT_LIMITS = {"max_order": D("500"), "max_vol": D("30000"), "max_loss": D("50")}
 FINAL = {"complete", "canceled", "failed"}
 AUTO_STRATEGIES = ("maker", "taker")
 ROTATE_SYMBOL = "ROTATE"
@@ -39,7 +39,7 @@ STRATEGY_PRESETS: dict[str, dict] = {
         "maker_requote_sec": 15.0,
         "maker_max_requotes": 3,
         "maker_spread_ticks": 1,
-        "max_order": D("25"),
+        "max_order": D("500"),
         "max_vol": D("5000"),
         "max_loss": D("20"),
     },
@@ -53,7 +53,7 @@ STRATEGY_PRESETS: dict[str, dict] = {
         "maker_requote_sec": 10.0,
         "maker_max_requotes": 4,
         "maker_spread_ticks": 0,
-        "max_order": D("50"),
+        "max_order": D("500"),
         "max_vol": D("15000"),
         "max_loss": D("50"),
     },
@@ -67,7 +67,7 @@ STRATEGY_PRESETS: dict[str, dict] = {
         "maker_requote_sec": 5.0,
         "maker_max_requotes": 6,
         "maker_spread_ticks": 0,
-        "max_order": D("100"),
+        "max_order": D("500"),
         "max_vol": D("30000"),
         "max_loss": D("100"),
     },

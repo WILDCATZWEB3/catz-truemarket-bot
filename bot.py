@@ -311,17 +311,21 @@ def _effective_quick_sizes(engine: Engine, fallback: list[Decimal]) -> list[Deci
     lim = engine.limits()["max_order"]
     saved = engine.quick_sizes()
     usable = [a for a in saved if a <= lim]
-    if saved == list(rules.DEFAULT_QUICK_SIZES) and lim < D("100") and D("10") <= lim and D("10") not in usable:
-        usable = sorted([D("10"), *usable])
     if usable:
-        return usable[:4]
+        return usable[:6]
     fb = [a for a in fallback if a <= lim]
-    return fb[:4] or [lim]
+    return fb[:6] or [lim]
+
+
+def _size_rows(buttons: list[InlineKeyboardButton]) -> list[list[InlineKeyboardButton]]:
+    # Legacy four-button custom sets are shown as two balanced rows.
+    width = 2 if len(buttons) == 4 else 3
+    return [buttons[i:i + width] for i in range(0, len(buttons), width)]
 
 
 def symbol_keyboard(sym: str, engine: Engine) -> InlineKeyboardMarkup:
-    amounts = _effective_quick_sizes(engine, [D(5), D(10), D(25), D(50)])
-    rows = [[InlineKeyboardButton(f"Buy ${fmt(a)}", callback_data=f"b:{sym}:{fmt(a)}") for a in amounts]]
+    amounts = _effective_quick_sizes(engine, list(rules.DEFAULT_QUICK_SIZES))
+    rows = _size_rows([InlineKeyboardButton(f"Buy ${fmt(a)}", callback_data=f"b:{sym}:{fmt(a)}") for a in amounts])
     rows.append([InlineKeyboardButton("Sell 50% (limit)", callback_data=f"s50:{sym}"),
                  InlineKeyboardButton("Sell all (limit)", callback_data=f"sa:{sym}")])
     rows.append([InlineKeyboardButton("⚡ Market sell all", callback_data=f"ms:{sym}"),
@@ -333,7 +337,7 @@ def symbol_keyboard(sym: str, engine: Engine) -> InlineKeyboardMarkup:
 
 AUTO_MARKETS = ["NVDAC", "TSLAC", "AMZNC", "AAPLC", "GOOGLC", "MSTRC", "METAC", "PLTRC", "SPCXC", "MUC",
                 "NVDA", "TSLA", "MSFTC", "AMDC", "HOODC", "QQQ", "SPY", "MSTR", "SNDKC", "ANTC"]
-AUTO_SIZES = [D(5), D(10), D(15), D(20), D(25)]
+AUTO_SIZES = list(rules.DEFAULT_QUICK_SIZES)
 AUTO_DELAYS = [(30, "30s"), (60, "1 min"), (120, "2 min"), (300, "5 min")]
 
 
@@ -379,7 +383,7 @@ def auto_market_keyboard(engine: Engine) -> InlineKeyboardMarkup:
 
 def arot_size_keyboard(engine: Engine) -> InlineKeyboardMarkup:
     sizes = _effective_quick_sizes(engine, AUTO_SIZES)
-    rows = [[InlineKeyboardButton("$" + fmt(a), callback_data=f"arot:s:{fmt(a)}") for a in sizes]]
+    rows = _size_rows([InlineKeyboardButton("$" + fmt(a), callback_data=f"arot:s:{fmt(a)}") for a in sizes])
     rows.append([InlineKeyboardButton("⬅️ Auto Trade", callback_data="auto"),
                  InlineKeyboardButton("🏠 Menu", callback_data="menu")])
     return InlineKeyboardMarkup(rows)
@@ -408,7 +412,7 @@ def arot_confirm_keyboard(amt: str, delay: str, top_n: int = 3, engine: Engine |
 
 def auto_size_keyboard(sym: str, engine: Engine) -> InlineKeyboardMarkup:
     sizes = _effective_quick_sizes(engine, AUTO_SIZES)
-    rows = [[InlineKeyboardButton(f"${fmt(a)}", callback_data=f"as:{sym}:{fmt(a)}") for a in sizes]]
+    rows = _size_rows([InlineKeyboardButton(f"${fmt(a)}", callback_data=f"as:{sym}:{fmt(a)}") for a in sizes])
     rows.append([InlineKeyboardButton("⬅️ Markets", callback_data="auto"),
                  InlineKeyboardButton("🏠 Menu", callback_data="menu")])
     return InlineKeyboardMarkup(rows)
@@ -900,7 +904,7 @@ def auto_status_text(engine: Engine) -> str:
 def limits_text(engine: Engine) -> str:
     lim = engine.limits()
     return (f"<b>Safety limits</b>\nMax order: {usd(lim['max_order'])}\nMax daily volume: {usd(lim['max_vol'])}\n"
-            f"Max daily loss: {usd(lim['max_loss'])}\n\nChange with /setlimit max_order 25")
+            f"Max daily loss: {usd(lim['max_loss'])}\n\nChange with /setlimit max_order 500")
 
 
 # ---------------- command handlers ----------------
@@ -2920,7 +2924,7 @@ SETTINGS_LIMIT_PRESETS: dict[str, list[Decimal]] = {
 }
 
 SETTINGS_LIMIT_META: dict[str, tuple[str, str]] = {
-    "max_order": ("Max Order USD", "Maximum USD size of any single manual or auto order (min $1)."),
+    "max_order": ("Max Order USD", "Maximum USD size of any single manual or auto order (default $500, min $1)."),
     "max_vol": ("Daily Volume Limit", "Maximum total trading volume per UTC day (hard cap $30,000)."),
     "max_loss": ("Daily Loss Limit", "Maximum realized daily loss before auto-trading halts."),
 }
@@ -3042,13 +3046,13 @@ def settings_quick_sizes_view(store: Store, uid: int | str, engine: Engine) -> t
         "💵 <b>Custom Quick-Size Buttons</b>\n\n"
         f"Current buttons: <b>{esc(_format_quick_sizes(sizes))}</b>\n"
         f"Active Max Order cap: <b>{usd(lim)}</b>{note}\n\n"
-        "Pick a preset pack or enter 4 custom USD amounts:"
+        "Pick a preset pack or enter 4 or 6 custom USD amounts:"
     )
     def _is_pack(name: str) -> bool:
         return list(rules.QUICK_SIZE_PRESETS[name]) == sizes
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton(f"Micro: $10/$25/$50/$100{' ✓' if _is_pack('micro') else ''}", callback_data="set:sizes:preset:micro")],
-        [InlineKeyboardButton(f"Standard: $25/$50/$100/$250{' ✓' if _is_pack('standard') else ''}", callback_data="set:sizes:preset:standard")],
+        [InlineKeyboardButton(f"Standard: $5/$10/$20/$30/$50/$100{' ✓' if _is_pack('standard') else ''}", callback_data="set:sizes:preset:standard")],
         [InlineKeyboardButton(f"Pro: $100/$250/$500/$1000{' ✓' if _is_pack('pro') else ''}", callback_data="set:sizes:preset:pro")],
         [InlineKeyboardButton("✏️ Enter Custom Sizes", callback_data="set:sizes:custom"),
          InlineKeyboardButton("♻️ Reset Defaults", callback_data="set:sizes:reset")],
@@ -3250,7 +3254,7 @@ async def handle_settings_text(update: Update, context: ContextTypes.DEFAULT_TYP
         try:
             sizes = rules.parse_quick_sizes(raw)
         except rules.RuleError as exc:
-            await reply(update, f"❌ {esc(exc)}\n\nSend 4 USD amounts (e.g. <code>15, 40, 120, 300</code>) or tap Cancel.",
+            await reply(update, f"❌ {esc(exc)}\n\nSend 4 or 6 USD amounts (e.g. <code>15, 40, 120, 300</code>) or tap Cancel.",
                         InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="set:sizes")]]))
             return True
         store.set_quick_sizes(uid, sizes)
@@ -3690,8 +3694,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     context.user_data["awaiting_settings_input"] = "quick_sizes"
                     await reply(
                         update,
-                        "✏️ <b>Enter 4 Custom Quick-Size USD Amounts</b>\n\n"
-                        "Send 4 distinct USD amounts separated by commas or spaces, e.g.:\n"
+                        "✏️ <b>Enter 4 or 6 Custom Quick-Size USD Amounts</b>\n\n"
+                        "Send 4 or 6 distinct USD amounts separated by commas or spaces, e.g.:\n"
                         "<code>15, 40, 120, 300</code>\n\n"
                         "Each amount must be between $1 and $30,000.",
                         InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="set:sizes")]]),

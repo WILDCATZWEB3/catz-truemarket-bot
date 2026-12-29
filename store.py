@@ -12,7 +12,7 @@ import sqlite3
 import threading
 import time
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -592,7 +592,7 @@ MENU_LAYOUT_PRESETS: dict[str, list[str]] = {
 }
 
 DEFAULT_MENU_LAYOUT = "trader"
-DEFAULT_QUICK_SIZES: list[str] = ["25", "50", "100", "250"]
+DEFAULT_QUICK_SIZES: list[str] = ["5", "10", "20", "30", "50", "100"]
 DEFAULT_AUTO_ROTATE_TOP_N = 3
 VALID_AUTO_ROTATE_COUNTS = (2, 3, 5)
 
@@ -636,13 +636,13 @@ def _normalize_quick_sizes(raw) -> list[str]:
     else:
         parsed = None
 
-    if isinstance(parsed, list) and len(parsed) == 4:
+    if isinstance(parsed, list) and len(parsed) in (4, 6):
         cleaned: list[Decimal] = []
         for x in parsed:
             d = _dec(x, "0")
             if d >= Decimal("1") and d <= Decimal("30000"):
                 cleaned.append(d)
-        if len(cleaned) == 4 and len(set(cleaned)) == 4:
+        if len(cleaned) == len(parsed) and len(set(cleaned)) == len(parsed):
             cleaned.sort()
             return [format(v.normalize(), "f") for v in cleaned]
     return list(DEFAULT_QUICK_SIZES)
@@ -810,6 +810,47 @@ class Store:
             self.conn.execute("ALTER TABLE user_preferences ADD COLUMN quick_sizes_json TEXT")
         if "auto_rotate_top_n" not in pref_cols:
             self.conn.execute("ALTER TABLE user_preferences ADD COLUMN auto_rotate_top_n INTEGER NOT NULL DEFAULT 3")
+
+        # One-time upgrade: saved limits and preferences otherwise override the new defaults.
+        migration = "migration_max_order_500_buy_sizes_v1"
+        done = self.conn.execute("SELECT value FROM settings WHERE key=?", (migration,)).fetchone()
+        if not done:
+            target = "500"
+            env_limit = os.environ.get("MAX_ORDER_USD", "").strip()
+            if env_limit:
+                try:
+                    env_value = Decimal(env_limit)
+                    if env_value.is_finite() and env_value > 0:
+                        target = env_limit
+                except (InvalidOperation, ValueError):
+                    pass
+            rows = self.conn.execute("SELECT key, value FROM settings").fetchall()
+            for row in rows:
+                key = str(row["key"])
+                if key != "limit_max_order" and not (key.startswith("u:") and key.endswith(":limit_max_order")):
+                    continue
+                try:
+                    saved = Decimal(str(row["value"]))
+                except (InvalidOperation, ValueError):
+                    saved = Decimal(0)
+                if not saved.is_finite() or saved <= 0 or saved < Decimal(target):
+                    self.conn.execute("UPDATE settings SET value=? WHERE key=?", (target, key))
+            rows = self.conn.execute("SELECT user_id, quick_sizes_json FROM user_preferences").fetchall()
+            for row in rows:
+                raw = row["quick_sizes_json"]
+                try:
+                    parsed = json.loads(raw) if raw else None
+                    old_default = parsed is None or (
+                        isinstance(parsed, list) and [Decimal(str(x)) for x in parsed] ==
+                        [Decimal("25"), Decimal("50"), Decimal("100"), Decimal("250")]
+                    )
+                except (ValueError, TypeError, InvalidOperation):
+                    old_default = True
+                if old_default:
+                    self.conn.execute("UPDATE user_preferences SET quick_sizes_json=? WHERE user_id=?",
+                                      (json.dumps(DEFAULT_QUICK_SIZES), row["user_id"]))
+            self.conn.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING",
+                              (migration, "1"))
 
     def close(self) -> None:
         with self._lock:
