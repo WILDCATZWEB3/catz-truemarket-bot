@@ -688,10 +688,18 @@ class Engine:
         def page_known(page: list[dict]) -> bool:
             return all(self._report_key(t) in known for t in page)
 
-        try:
-            reports = await self.client.list_cefi_trade_reports(stop=page_known)
-        except TypeError:
-            reports = await self.client.list_cefi_trade_reports()
+        async def fetch_reports() -> list[dict]:
+            try:
+                return await self.client.list_cefi_trade_reports(stop=page_known)
+            except TypeError:
+                return await self.client.list_cefi_trade_reports()
+
+        # Reports and the open-order list are independent: fetch them concurrently.
+        reports, open_remote, local_open = await asyncio.gather(
+            fetch_reports(),
+            self.client.list_orders_filtered(self._OPEN_STATUSES, venue="cefi"),
+            asyncio.to_thread(self._local_open_live_ids),
+        )
         new_reports: list[dict] = []
         for t in reports:
             if not t.get("external_id"):
@@ -701,14 +709,12 @@ class Engine:
                 continue
             new_reports.append(t)
 
-        open_remote = await self.client.list_orders_filtered(self._OPEN_STATUSES, venue="cefi")
         fetched: dict[str, dict] = {}
         for d in open_remote:
             oid = d.get("order_id") or d.get("id")
             if oid:
                 fetched[str(oid)] = d
 
-        local_open = await asyncio.to_thread(self._local_open_live_ids)
         wanted: set[str] = set()
         for t in new_reports:
             wanted.add(str(t.get("external_id")))
@@ -723,12 +729,17 @@ class Engine:
         lookups = [oid for oid in wanted if oid not in fetched]
         if len(lookups) > 60:
             raise RuntimeError(f"{len(lookups)} orders need individual reads")
-        for oid in lookups:
-            try:
-                d = await self.client.get_order(oid)
-            except Exception as exc:  # noqa: BLE001
-                log.debug("incremental sync: order %s lookup failed: %s", oid, exc)
-                continue
+        sem = asyncio.Semaphore(6)
+
+        async def lookup(oid: str):
+            async with sem:
+                try:
+                    return oid, await self.client.get_order(oid)
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("incremental sync: order %s lookup failed: %s", oid, exc)
+                    return oid, None
+
+        for oid, d in await asyncio.gather(*(lookup(o) for o in lookups)):
             if isinstance(d, dict):
                 d = d.get("data") if isinstance(d.get("data"), dict) else d
                 if not (d.get("order_id") or d.get("id")):
