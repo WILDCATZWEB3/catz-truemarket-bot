@@ -333,7 +333,7 @@ def skewed_maker_price(
     return maker_price(side_l, bid, ask, ref, spread_ticks=eff_ticks, improve_ticks=eff_improve)
 
 
-MAX_DAILY_VOLUME_CAP = D("30000")
+MAX_DAILY_VOLUME_CAP = D("200000")
 DEFAULT_QUICK_SIZES: tuple[Decimal, ...] = (D("5"), D("10"), D("20"), D("30"), D("50"), D("100"))
 QUICK_SIZE_PRESETS: dict[str, tuple[Decimal, ...]] = {
     "micro": (D("10"), D("25"), D("50"), D("100")),

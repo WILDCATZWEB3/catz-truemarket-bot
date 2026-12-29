@@ -640,7 +640,7 @@ def _normalize_quick_sizes(raw) -> list[str]:
         cleaned: list[Decimal] = []
         for x in parsed:
             d = _dec(x, "0")
-            if d >= Decimal("1") and d <= Decimal("30000"):
+            if d >= Decimal("1") and d <= Decimal("200000"):
                 cleaned.append(d)
         if len(cleaned) == len(parsed) and len(set(cleaned)) == len(parsed):
             cleaned.sort()
@@ -851,6 +851,25 @@ class Store:
                                       (json.dumps(DEFAULT_QUICK_SIZES), row["user_id"]))
             self.conn.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING",
                               (migration, "1"))
+
+        # One-time upgrade of daily volume limits set to the previous $30,000 cap.
+        volume_migration = "migration_max_daily_volume_200000_v1"
+        done = self.conn.execute("SELECT value FROM settings WHERE key=?", (volume_migration,)).fetchone()
+        if not done:
+            rows = self.conn.execute("SELECT key, value FROM settings").fetchall()
+            for row in rows:
+                key = str(row["key"])
+                if key != "limit_max_vol" and not (key.startswith("u:") and key.endswith(":limit_max_vol")):
+                    continue
+                try:
+                    saved = Decimal(str(row["value"]))
+                except (InvalidOperation, ValueError):
+                    continue
+                # Legacy values above the old cap were also clamped to $30,000.
+                if saved.is_finite() and saved >= Decimal("30000"):
+                    self.conn.execute("UPDATE settings SET value=? WHERE key=?", ("200000", key))
+            self.conn.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING",
+                              (volume_migration, "1"))
 
     def close(self) -> None:
         with self._lock:

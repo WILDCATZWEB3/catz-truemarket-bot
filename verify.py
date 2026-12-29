@@ -248,7 +248,7 @@ async def test_dry_run(client: TrueMarketsClient) -> None:
         check("max daily volume cap blocks order", False)
     except TradeError as exc:
         check("max daily volume cap blocks order", "volume cap" in str(exc), str(exc))
-    engine.set_limit("max_vol", D("30000"))
+    engine.set_limit("max_vol", D("200000"))
 
     notes.clear()
     job = await engine.auto_start(sym, D("10"), delay_sec=2, max_cycles=2, strategy="taker")
@@ -1443,22 +1443,22 @@ async def test_stats_dashboard_and_pnl_card():
     st.close()
 
 
-async def test_volume_cap_30k_and_admin_analytics():
-    print("\n== 12. $30,000 daily volume cap and admin-only user analytics ==")
+async def test_volume_cap_200k_and_admin_analytics():
+    print("\n== 12. $200,000 daily volume cap and admin-only user analytics ==")
     import time as _time
     from datetime import datetime, timezone, timedelta
     import bot
     from engine import Engine, TradeError, DEFAULT_LIMITS
     from tmclient import TrueMarketsClient
 
-    check("default daily volume cap is $30,000", DEFAULT_LIMITS["max_vol"] == D("30000"), str(DEFAULT_LIMITS))
+    check("default daily volume cap is $200,000", DEFAULT_LIMITS["max_vol"] == D("200000"), str(DEFAULT_LIMITS))
     tmp = tempfile.mkdtemp(prefix="tmanalytics-")
     st = Store(os.path.join(tmp, "a.db"))
     U = st.for_user(5005)
     eng = Engine(TrueMarketsClient(None), U, dry_run_default=True)
     eng.mode = "dry"
-    eng.set_limit("max_order", D("100000"))  # isolate the daily volume cap from the $500 per-order cap
-    check("engine default daily volume cap is $30,000", eng.limits()["max_vol"] == D("30000"), str(eng.limits()))
+    eng.set_limit("max_order", D("300000"))  # isolate the daily volume cap from the $500 per-order cap
+    check("engine default daily volume cap is $200,000", eng.limits()["max_vol"] == D("200000"), str(eng.limits()))
 
     async def safety_ok(notional):
         try:
@@ -1468,19 +1468,21 @@ async def test_volume_cap_30k_and_admin_analytics():
             return "volume cap" not in str(exc)
 
     check("$29,999 order allowed with $0 traded today", await safety_ok("29999"))
-    check("$30,000 order allowed (exactly at the cap)", await safety_ok("30000"))
-    check("$30,000.01 order blocked by the $30,000 cap", not await safety_ok("30000.01"))
+    check("$200,000.01 order allowed above the previous cap", await safety_ok("30000.01"))
+    check("$199,999 order allowed with $0 traded today", await safety_ok("199999"))
+    check("$200,000 order allowed (exactly at the cap)", await safety_ok("200000"))
+    check("$200,000.01 order blocked by the $200,000 cap", not await safety_ok("200000.01"))
     U.insert_order(id="v1", mode="dry", symbol="NVDA", side="buy", type="limit", price="100", qty="250",
                    filled_qty="250", avg_price="100", status="complete", liquidity="taker", fee="0", source="manual")
-    check("after $25,000 traded: $4,999 more allowed", await safety_ok("4999"))
-    check("after $25,000 traded: $5,000 more allowed (exactly $30,000)", await safety_ok("5000"))
-    check("after $25,000 traded: $5,000.01 more blocked", not await safety_ok("5000.01"))
+    check("after $25,000 traded: $174,999 more allowed", await safety_ok("174999"))
+    check("after $25,000 traded: $175,000 more allowed (exactly $200,000)", await safety_ok("175000"))
+    check("after $25,000 traded: $175,000.01 more blocked", not await safety_ok("175000.01"))
     msg = ""
     try:
-        await eng.check_safety(D("6000"), "NVDA", "manual")
+        await eng.check_safety(D("175001"), "NVDA", "manual")
     except TradeError as exc:
         msg = str(exc)
-    check("cap error message shows the $30,000 limit", "$30,000" in msg, msg)
+    check("cap error message shows the $200,000 limit", "$200,000" in msg, msg)
 
     # ---- activity recording + analytics math ----
     st2 = Store(os.path.join(tmp, "b.db"))
@@ -3018,7 +3020,7 @@ async def test_leaderboard_rotation_alerts_presets():
         # Reload engine on same store -> preset params survive restart
         eng2 = Engine(fc, ust, dry_run_default=True, fill_timeout=1.0, poll_interval=0.05)
         check("Preset parameters persist across Engine restart",
-              eng2.active_preset() == "fast" and eng2.maker_requote_sec == 5.0 and eng2.limits()["max_vol"] == D("30000"))
+              eng2.active_preset() == "fast" and eng2.maker_requote_sec == 5.0 and eng2.limits()["max_vol"] == D("200000"))
 
         # --- D. Multi-Pair Auto-Rotation: ranking, execution, persistence & resume ---
         ranked = await eng2.scan_top_arena_pairs(top_n=3)
@@ -3449,11 +3451,11 @@ async def test_settings_hub_and_custom_buttons() -> None:
           _raises_rule(lambda: rules.parse_quick_sizes("10, 10, 20, 30")))
     check("parse_quick_sizes rejects values below $1",
           _raises_rule(lambda: rules.parse_quick_sizes("0.5, 10, 20, 30")))
-    check("parse_quick_sizes rejects values above $30,000",
-          _raises_rule(lambda: rules.parse_quick_sizes("10, 20, 30, 30001")))
-    check("validate_limit_value caps max_vol at $30,000",
-          rules.validate_limit_value("max_vol", D("30000")) == D("30000")
-          and _raises_rule(lambda: rules.validate_limit_value("max_vol", D("30000.01"))))
+    check("parse_quick_sizes rejects values above $200,000",
+          _raises_rule(lambda: rules.parse_quick_sizes("10, 20, 30, 200001")))
+    check("validate_limit_value caps max_vol at $200,000",
+          rules.validate_limit_value("max_vol", D("200000")) == D("200000")
+          and _raises_rule(lambda: rules.validate_limit_value("max_vol", D("200000.01"))))
 
     # --- B. Legacy SQLite migration for user_preferences ---
     tmp_db = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
@@ -3578,13 +3580,13 @@ async def test_settings_hub_and_custom_buttons() -> None:
               "b:NVDAC:15" in sym_cbs_capped and "b:NVDAC:40" in sym_cbs_capped and "b:NVDAC:120" not in sym_cbs_capped,
               str(sym_cbs_capped))
 
-        # Verify engine.set_limit enforces $30,000 daily volume cap
+        # Verify engine.set_limit enforces $200,000 daily volume cap
         vol_blocked = False
         try:
-            eng.set_limit("max_vol", D("30001"))
+            eng.set_limit("max_vol", D("200001"))
         except TradeError:
             vol_blocked = True
-        check("engine.set_limit blocks daily volume above $30,000", vol_blocked)
+        check("engine.set_limit blocks daily volume above $200,000", vol_blocked)
 
         # Verify auto_rotate_top_n persistence & Auto Trade label
         eng.set_auto_rotate_top_n(5)
@@ -3812,7 +3814,7 @@ async def test_audit_regressions() -> None:
     px_tiny = rules.maker_price("buy", None, tiny_tick, tiny_tick)
     check("maker_price buy handles ask <= tick without RuleError", px_tiny > 0, str(px_tiny))
 
-    # 2. Engine.limits() clamps max_vol to $30,000 even from legacy DB or env var
+    # 2. Engine.limits() clamps max_vol to $200,000 even from legacy DB or env var
     tmp_db = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
     tmp_db.close()
     saved_env_vol = os.environ.get("MAX_DAILY_VOLUME_USD")
@@ -3821,12 +3823,12 @@ async def test_audit_regressions() -> None:
         ust = st.for_user("77001")
         cl = TrueMarketsClient(None)
         eng = Engine(cl, ust, dry_run_default=True)
-        ust.set_setting("limit_max_vol", "50000")
-        check("limits() clamps legacy DB limit_max_vol > $30,000 to $30,000",
+        ust.set_setting("limit_max_vol", "250000")
+        check("limits() clamps legacy DB limit_max_vol > $200,000 to $200,000",
               eng.limits()["max_vol"] == rules.MAX_DAILY_VOLUME_CAP, str(eng.limits()["max_vol"]))
         ust.set_setting("limit_max_vol", "")
-        os.environ["MAX_DAILY_VOLUME_USD"] = "99999"
-        check("limits() clamps env MAX_DAILY_VOLUME_USD > $30,000 to $30,000",
+        os.environ["MAX_DAILY_VOLUME_USD"] = "299999"
+        check("limits() clamps env MAX_DAILY_VOLUME_USD > $200,000 to $200,000",
               eng.limits()["max_vol"] == rules.MAX_DAILY_VOLUME_CAP, str(eng.limits()["max_vol"]))
         ust.set_setting("limit_max_order", "-5")
         check("limits() falls back to default when stored limit is non-positive",
@@ -4544,8 +4546,8 @@ async def test_order_limit_500_and_buy_buttons() -> None:
         client = Client()
         eng = Engine(client, st.for_user(111), dry_run_default=True)
         check("default max order is $500", DEFAULT_LIMITS["max_order"] == D("500") and eng.limits()["max_order"] == D("500"))
-        check("raising order limit leaves daily volume and loss defaults unchanged",
-              eng.limits()["max_vol"] == D("30000") and eng.limits()["max_loss"] == D("50"))
+        check("order and daily loss defaults coexist with the $200,000 daily volume default",
+              eng.limits()["max_vol"] == D("200000") and eng.limits()["max_loss"] == D("50"))
         check("default quick sizes match in storage, rules and settings",
               eng.quick_sizes() == expected and list(rules.QUICK_SIZE_PRESETS["standard"]) == expected
               and rules.parse_quick_sizes("$5, $10, $20, $30, $50, $100") == expected)
@@ -4903,6 +4905,78 @@ async def test_maker_activity_patience_and_restart_recovery():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_daily_volume_200k_migration():
+    print("\n=== 27. $200,000 daily volume migration, presets and settings ===")
+    from unittest.mock import patch
+    import bot
+
+    migration = "migration_max_daily_volume_200000_v1"
+    with tempfile.TemporaryDirectory(prefix="tmvolume200k-") as tmp, patch.dict(os.environ, {"DRY_RUN": "true"}):
+        os.environ.pop("MAX_DAILY_VOLUME_USD", None)
+        db = os.path.join(tmp, "t.db")
+        st = Store(db)
+        st.conn.execute("DELETE FROM settings WHERE key=?", (migration,))
+        st.conn.commit()
+        st.set_setting("limit_max_vol", "30000")
+        saved = {
+            1: "30000", 2: "30000.00", 3: "15000", 4: "5000", 5: "29999.99",
+            6: "1000", 7: "50000", 8: "200000", 9: "", 10: "invalid", 11: "NaN",
+        }
+        for uid, value in saved.items():
+            st.for_user(uid).set_setting("limit_max_vol", value)
+        st.for_user(1).set_setting("limit_max_order", "50")
+        st.for_user(1).set_setting("limit_max_loss", "30000")
+        st.set_setting("unrelated:limit_max_vol", "30000")
+        st.set_quick_sizes(1, [10000, 30000, 100000, 200000])
+        st.close()
+
+        st = Store(db)
+        client = TrueMarketsClient(None)
+        eng = Engine(client, st.for_user(1), dry_run_default=True)
+        check("daily volume migration raises global and per-user old caps to $200,000",
+              st.get_setting("limit_max_vol") == "200000"
+              and all(st.for_user(uid).get_setting("limit_max_vol") == "200000" for uid in (1, 2, 7, 8))
+              and eng.limits()["max_vol"] == D("200000"))
+        check("daily volume migration preserves customized lower limits",
+              all(st.for_user(uid).get_setting("limit_max_vol") == saved[uid]
+                  and Engine(client, st.for_user(uid), dry_run_default=True).limits()["max_vol"] == D(saved[uid])
+                  for uid in (3, 4, 5, 6)))
+        check("daily volume migration leaves unset, invalid and unrelated settings alone",
+              st.for_user(99).get_setting("limit_max_vol") is None
+              and Engine(client, st.for_user(99), dry_run_default=True).limits()["max_vol"] == D("200000")
+              and all(st.for_user(uid).get_setting("limit_max_vol") == saved[uid] for uid in (9, 10, 11))
+              and st.get_setting("unrelated:limit_max_vol") == "30000"
+              and st.for_user(1).get_setting("limit_max_order") == "50"
+              and st.for_user(1).get_setting("limit_max_loss") == "30000")
+        check("quick-size validation and storage accept up to $200,000",
+              rules.parse_quick_sizes([10000, 30000, 100000, 200000]) == [D("10000"), D("30000"), D("100000"), D("200000")]
+              and st.get_quick_sizes(1) == [D("10000"), D("30000"), D("100000"), D("200000")])
+
+        text, kb = bot.settings_limit_edit_view(eng, "max_vol")
+        callbacks = [b.callback_data for row in kb.inline_keyboard for b in row]
+        check("daily volume settings offer and display $200,000",
+              "hard cap $200,000" in text and "$200,000.00" in text
+              and "set:lim:set:max_vol:200000" in callbacks and "set:lim:set:max_vol:30000" in callbacks,
+              text + str(callbacks))
+
+        expected = {"safe": D("5000"), "balanced": D("15000"), "fast": D("200000")}
+        preset_ok = True
+        for name, value in expected.items():
+            eng.apply_preset(name)
+            preset_ok = preset_ok and eng.limits()["max_vol"] == value
+        check("Fast preset uses $200,000 and Safe and Balanced keep lower limits", preset_ok)
+
+        eng.set_limit("max_vol", D("30000"))
+        st.set_setting("limit_max_vol", "30000")
+        st.close()
+        st = Store(db)
+        check("daily volume migration runs only once and preserves later $30,000 choices",
+              st.get_setting(migration) == "1"
+              and st.for_user(1).get_setting("limit_max_vol") == "30000"
+              and st.get_setting("limit_max_vol") == "30000")
+        st.close()
+
+
 async def main() -> int:
     test_rules()
     client = TrueMarketsClient(None)
@@ -4919,7 +4993,7 @@ async def main() -> int:
     await test_key_and_live_hardening()
     await test_owner_byo_key_connect()
     await test_stats_dashboard_and_pnl_card()
-    await test_volume_cap_30k_and_admin_analytics()
+    await test_volume_cap_200k_and_admin_analytics()
     await test_deposit_feature()
     await test_migrated_user_order_sync()
     await test_referral_links()
@@ -4935,6 +5009,7 @@ async def main() -> int:
     await test_maker_fill_reliability()
     await test_order_limit_500_and_buy_buttons()
     await test_maker_activity_patience_and_restart_recovery()
+    test_daily_volume_200k_migration()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     print(f"\n==== {passed}/{len(RESULTS)} checks passed ====")
     for n, ok, d in RESULTS:

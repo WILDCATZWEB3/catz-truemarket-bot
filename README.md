@@ -32,6 +32,7 @@ Dry-run (paper) mode is ON by default and uses live True Markets CeFi EBBO webso
 - `/mode [dry|live]` (live requires an API key + explicit confirmation)
 - `/limits`, `/setlimit <max_order|max_vol|max_loss> <usd>`
   - Default maximum order: $500 per user. Default buy and auto-trade buttons: $5, $10, $20, $30, $50, $100.
+  - Default and maximum daily trading volume: $200,000 per user (UTC day). Users can set a lower daily limit.
 
 ## Run locally
 ```bash

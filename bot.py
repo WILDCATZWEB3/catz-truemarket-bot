@@ -2522,7 +2522,7 @@ def alerts_view(store: Store, user_id: int | str) -> tuple[str, InlineKeyboardMa
         "<b>🔔 Alerts &amp; Daily Recap</b>\n\n"
         f"<b>Daily Recap:</b> {recap_s}\n"
         f"<b>Loop Alerts:</b> {loop_s}\n\n"
-        "• <b>Loop Alerts</b> ping you immediately if an auto loop hits your daily volume/loss limit, the $30,000 cap, or repeated API errors.\n"
+        "• <b>Loop Alerts</b> ping you immediately if an auto loop hits your daily volume/loss limit, the $200,000 cap, or repeated API errors.\n"
         "• <b>Daily Recap</b> summarizes your fills, live volume farmed, net PnL, and active referrals."
     )
     return text, alerts_keyboard(prefs)
@@ -2919,13 +2919,13 @@ async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ---------------- unified /settings hub & custom buttons ----------------
 SETTINGS_LIMIT_PRESETS: dict[str, list[Decimal]] = {
     "max_order": [D("25"), D("50"), D("100"), D("250"), D("500")],
-    "max_vol": [D("1000"), D("5000"), D("15000"), D("30000")],
+    "max_vol": [D("1000"), D("5000"), D("15000"), D("30000"), D("100000"), D("200000")],
     "max_loss": [D("25"), D("50"), D("100"), D("250"), D("500")],
 }
 
 SETTINGS_LIMIT_META: dict[str, tuple[str, str]] = {
     "max_order": ("Max Order USD", "Maximum USD size of any single manual or auto order (default $500, min $1)."),
-    "max_vol": ("Daily Volume Limit", "Maximum total trading volume per UTC day (hard cap $30,000)."),
+    "max_vol": ("Daily Volume Limit", "Maximum total trading volume per UTC day (hard cap $200,000)."),
     "max_loss": ("Daily Loss Limit", "Maximum realized daily loss before auto-trading halts."),
 }
 
@@ -3110,7 +3110,7 @@ def settings_limits_view(engine: Engine) -> tuple[str, InlineKeyboardMarkup]:
     text = (
         "🛡 <b>Risk &amp; Limits</b>\n\n"
         f"• <b>Max Order USD:</b> <b>{usd(lim['max_order'])}</b>\n"
-        f"• <b>Daily Volume Limit:</b> <b>{usd(lim['max_vol'])}</b> (hard cap $30,000)\n"
+        f"• <b>Daily Volume Limit:</b> <b>{usd(lim['max_vol'])}</b> (hard cap $200,000)\n"
         f"• <b>Daily Loss Limit:</b> <b>{usd(lim['max_loss'])}</b>\n"
         f"• <b>Today's Volume ({'DRY' if engine.is_dry else 'LIVE'}):</b> {usd(used_vol)}\n\n"
         "Select a limit to edit:"
@@ -3697,7 +3697,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         "✏️ <b>Enter 4 or 6 Custom Quick-Size USD Amounts</b>\n\n"
                         "Send 4 or 6 distinct USD amounts separated by commas or spaces, e.g.:\n"
                         "<code>15, 40, 120, 300</code>\n\n"
-                        "Each amount must be between $1 and $30,000.",
+                        "Each amount must be between $1 and $200,000.",
                         InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="set:sizes")]]),
                     )
                 else:
