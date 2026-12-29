@@ -1622,6 +1622,7 @@ async def test_volume_cap_200k_and_admin_analytics():
                   text == "⛔ Admin only." and not any(w in text for w in leak_words), text[:120])
 
         # activity tracking via guard, once per update
+        bot.flush_user_activity(st4)  # earlier taps by this user may still be buffered by the debounce
         n0 = st4.conn.execute("SELECT COALESCE(SUM(interaction_count),0) FROM bot_users WHERE user_id='6528543893'").fetchone()[0]
         u = Upd(6528543893, username="someone")
         u.update_id = 990001  # same Telegram update seen by handler + remember_chat
@@ -1631,9 +1632,12 @@ async def test_volume_cap_200k_and_admin_analytics():
         u2.update_id = 990002
         await bot.guard(u2, ctx_for(app))
         row = st4.conn.execute("SELECT interaction_count, username FROM bot_users WHERE user_id='6528543893'").fetchone()
-        check("guard records user activity once per update with username (2 updates = +2)",
+        before_flush = row["interaction_count"] - n0 if row is not None else None
+        bot.flush_user_activity(st4)
+        row = st4.conn.execute("SELECT interaction_count, username FROM bot_users WHERE user_id='6528543893'").fetchone()
+        check("guard records user activity once per update with username (2 updates = +2, buffered taps flushed)",
               row is not None and row["interaction_count"] - n0 == 2 and row["username"] == "someone",
-              str(dict(row) if row else None))
+              f"before flush +{before_flush}; after flush " + str(dict(row) if row else None))
         Sent.items = []
         await bot.cmd_start(Upd(6528543893), ctx_for(app))
         check("regular user's /start menu has no Analytics button",
@@ -1642,7 +1646,7 @@ async def test_volume_cap_200k_and_admin_analytics():
         await bot.cmd_start(Upd(8739180241), ctx_for(app))
         check("admin's /start menu has Analytics button",
               Sent.items and "analytics:overview" in cbs(Sent.items[-1][1]), str(cbs(Sent.items[-1][1]) if Sent.items else None))
-        txt = bot.analytics_text(st4, "overview")
+        txt = await bot.analytics_text(st4, "overview")
         check("analytics overview renders DAU/WAU/MAU labels",
               "Daily active" in txt and "Weekly active" in txt and "Monthly active" in txt)
         st4.close()
@@ -4977,6 +4981,268 @@ def test_daily_volume_200k_migration():
         st.close()
 
 
+async def test_fast_commands_incremental_sync_and_caches() -> None:
+    print("\n== 24. Fast commands: background fill sync, incremental sync, settings cache, activity debounce ==")
+    import tempfile as _tf
+    import bot as bot_mod
+
+    class FakeClient:
+        has_key = True
+
+        def __init__(self, orders, reports=None):
+            self.orders = orders
+            self.reports = reports or []
+            self.full_lists = 0
+            self.report_calls = 0
+            self.lookups = 0
+            self.delay = 0.0
+
+        async def list_all_orders(self, venue="cefi", max_pages=50):
+            self.full_lists += 1
+            if self.delay:
+                await asyncio.sleep(self.delay)
+            return [dict(o) for o in self.orders]
+
+        async def list_orders_filtered(self, statuses, venue="cefi", max_pages=10):
+            want = set(statuses.split(","))
+            return [dict(o) for o in self.orders if o.get("status") in want]
+
+        async def list_cefi_trade_reports(self, max_pages=100, stop=None):
+            self.report_calls += 1
+            out = []
+            reps = [dict(t) for t in self.reports]  # newest first
+            for i in range(0, len(reps), 2):
+                page = reps[i:i + 2]
+                out.extend(page)
+                if stop is not None and page and stop(page):
+                    break
+            return out
+
+        async def get_order(self, oid):
+            self.lookups += 1
+            for o in self.orders:
+                if o["order_id"] == oid:
+                    return dict(o)
+            raise RuntimeError("not found")
+
+    def order(oid, status, filled, qty="1", px="100"):
+        return {"order_id": oid, "asset_symbol": "QQQ", "side": "buy", "type": "limit", "price": px,
+                "qty": qty, "executed_qty": filled, "executed_vwap": px, "status": status,
+                "updated_at": "2026-12-29T08:00:00Z"}
+
+    def trade(oid, mid, qty="1", px="100", flag="SETTER"):
+        return {"msg_type": "REPORT_TRADE", "external_id": oid, "match_id": mid, "trade_qty": qty,
+                "trade_price": px, "liq_flag": flag}
+
+    async def exercise(mk_store, label):
+        orders = [order(f"old-{i}", "complete", "1") for i in range(30)]
+        orders.append(order("rest-1", "active", "0"))
+        reports = [trade(f"old-{i}", f"m{i}") for i in range(30)][::-1]
+        tmp_store = mk_store()
+        us = tmp_store.for_user("777")
+        # The bot placed rest-1 earlier and it is still resting locally.
+        us.insert_order(id="rest-1", mode="live", symbol="QQQ", side="buy", type="limit",
+                        price="100", qty="1", status="active", source="auto")
+        client = FakeClient(orders, reports)
+        eng = Engine(client, us, dry_run_default=False)
+        eng.mode = "live"
+
+        ok = await eng.sync_live_fills()
+        check(f"{label}: first sync is a full sync", ok and client.full_lists == 1 and eng._sync_full_at > 0,
+              f"full_lists={client.full_lists}")
+        base_rows = {r["id"]: dict(r) for r in tmp_store.conn.execute("SELECT * FROM orders").fetchall()}
+
+        # Nothing changed: incremental sync fetches no full list and writes nothing.
+        writes = []
+        orig_bulk = us.update_orders_bulk
+
+        def spy_bulk(updates):
+            writes.append(len(updates))
+            return orig_bulk(updates)
+        us.update_orders_bulk = spy_bulk
+        ok = await eng.sync_live_fills()
+        after_rows = {r["id"]: dict(r) for r in tmp_store.conn.execute("SELECT * FROM orders").fetchall()}
+        check(f"{label}: incremental sync skips the full order history fetch",
+              ok and client.full_lists == 1, f"full_lists={client.full_lists}")
+        check(f"{label}: incremental sync with no changes writes no orders",
+              sum(writes) == 0 and after_rows == base_rows, f"writes={writes}")
+
+        # rest-1 fills as maker; a new order new-1 fills too.
+        for o in client.orders:
+            if o["order_id"] == "rest-1":
+                o.update(status="complete", executed_qty="1", updated_at="2026-12-29T09:00:00Z")
+        client.orders.append(order("new-1", "complete", "1"))
+        client.reports = [trade("new-1", "mn1"), trade("rest-1", "mr1")] + client.reports
+        ok = await eng.sync_live_fills()
+        r1 = us.get_order("rest-1")
+        n1 = us.get_order("new-1")
+        check(f"{label}: incremental sync records a resting order that filled",
+              ok and r1 is not None and r1["status"] == "complete" and D(r1["filled_qty"]) == 1,
+              str(dict(r1) if r1 else None))
+        check(f"{label}: incremental sync imports a new filled exchange order with maker liquidity",
+              n1 is not None and n1["liquidity"] == "maker" and client.full_lists == 1,
+              f"{dict(n1) if n1 else None} full_lists={client.full_lists}")
+        check(f"{label}: incremental sync looked up only the changed orders",
+              client.lookups <= 3, f"lookups={client.lookups}")
+
+        # Partial fill on a resting order keeps earlier maker reports when a later taker fill arrives.
+        client.orders.append(order("part-1", "active", "0.4"))
+        client.reports = [trade("part-1", "mp1", qty="0.4", flag="SETTER")] + client.reports
+        await eng.sync_live_fills()
+        for o in client.orders:
+            if o["order_id"] == "part-1":
+                o.update(status="complete", executed_qty="1", updated_at="2026-12-29T09:30:00Z")
+        client.reports = [trade("part-1", "mp2", qty="0.6", flag="TAKER")] + client.reports
+        await eng.sync_live_fills()
+        p1 = us.get_order("part-1")
+        check(f"{label}: incremental sync keeps the full maker/taker split across partial fills",
+              p1 is not None and p1["liquidity"] == "mixed" and abs(D(p1["maker_notional"]) - D("40")) < D("0.0001"),
+              str(dict(p1) if p1 else None))
+
+        # Compare with a fresh full sync of the same exchange state.
+        ref_store = mk_store()
+        ref = Engine(FakeClient(client.orders, client.reports), ref_store.for_user("777"), dry_run_default=False)
+        ref.mode = "live"
+        await ref.sync_live_fills()
+        a = ref_store.for_user("777").performance_stats("live", "all")
+        b = us.performance_stats("live", "all")
+        check(f"{label}: incremental result matches a full sync (fills, volume, maker volume, points)",
+              a["fills"] == b["fills"] and a["volume"] == b["volume"] and a["maker_volume"] == b["maker_volume"]
+              and a["points"] == b["points"],
+              f"full={a['fills']}/{a['volume']}/{a['maker_volume']}/{a['points']} incr={b['fills']}/{b['volume']}/{b['maker_volume']}/{b['points']}")
+
+        # Periodic backfill.
+        eng._sync_full_at = time.time() - eng.FULL_SYNC_INTERVAL - 1
+        await eng.sync_live_fills()
+        check(f"{label}: periodic full backfill runs after the full-sync interval", client.full_lists == 2,
+              f"full_lists={client.full_lists}")
+
+        # /execution returns immediately while a slow exchange sync is running in the background.
+        client.delay = 3.0
+        eng._sync_at = 0.0
+        eng._sync_ok = False
+        t0 = time.monotonic()
+        text, kb = await bot_mod.execution_view(eng, "all")
+        dt = time.monotonic() - t0
+        bg = eng._sync_bg_task
+        check(f"{label}: /execution replies immediately without waiting for a slow fill sync ({dt:.2f}s)",
+              dt < 1.0 and "Execution Quality" in text, f"dt={dt:.2f}")
+        started = bg is not None and not bg.done()
+        again = eng.request_live_fill_sync(max_age=60)
+        check(f"{label}: /execution starts one background fill sync and deduplicates repeats",
+              started and again is False, f"started={started} again={again}")
+        tv = time.monotonic()
+        await bot_mod.volume_text(eng)
+        await bot_mod.stats_text(eng, "all")
+        dtv = time.monotonic() - tv
+        check(f"{label}: /volume and /stats reply immediately while the background sync runs ({dtv:.2f}s)",
+              dtv < 1.0, f"dt={dtv:.2f}")
+        if bg is not None:
+            await bg
+        client.delay = 0.0
+
+        # Event loop stays responsive while heavy DB reads run in worker threads.
+        ticks = 0
+
+        async def ticker():
+            nonlocal ticks
+            while True:
+                await asyncio.sleep(0.01)
+                ticks += 1
+        tk = asyncio.create_task(ticker())
+        lock = tmp_store._lock if hasattr(tmp_store, "_lock") else tmp_store._store._lock
+        lock.acquire()
+        try:
+            task = asyncio.create_task(bot_mod.execution_view(eng, "all"))
+            await asyncio.sleep(0.3)
+            during = ticks
+            check(f"{label}: event loop keeps running while a DB read waits on the store lock ({during} ticks)",
+                  during >= 10 and not task.done(), f"ticks={during} done={task.done()}")
+        finally:
+            lock.release()
+        await task
+        tk.cancel()
+
+        # Settings cache invalidation on writes.
+        us.set_setting("mode", "live")
+        check(f"{label}: mode write is read back immediately", us.get_setting("mode") == "live")
+        us.set_setting("mode", "dry")
+        check(f"{label}: changing mode is reflected immediately", us.get_setting("mode") == "dry")
+        us.set_setting("limit_max_order", "500")
+        us.set_setting("limit_max_order", "250")
+        check(f"{label}: changing max order is reflected immediately", us.get_setting("limit_max_order") == "250")
+        us.set_setting("limit_max_vol", "200000")
+        us.set_setting("limit_max_vol", "50000")
+        check(f"{label}: changing daily volume cap is reflected immediately", us.get_setting("limit_max_vol") == "50000")
+        us.set_setting("auto_strategy", "maker")
+        us.set_setting("auto_strategy", "taker")
+        check(f"{label}: changing strategy is reflected immediately", us.get_setting("auto_strategy") == "taker")
+        root = tmp_store
+        root.save_user_key("777", "k1", "{}", "s" * 16) if False else None
+        tmp_store.close()
+        ref_store.close()
+
+    tmp = _tf.mkdtemp(prefix="tmfast-")
+    counter = {"n": 0}
+
+    def mk_sqlite():
+        counter["n"] += 1
+        return Store(os.path.join(tmp, f"s{counter['n']}.db"))
+
+    await exercise(mk_sqlite, "SQLite")
+
+    pg_url = os.environ.get("TEST_DATABASE_URL", "postgresql://tmtest:tmtest@localhost:5432/tmtest")
+    pg_ok = False
+    try:
+        import psycopg
+        with psycopg.connect(pg_url, connect_timeout=3):
+            pg_ok = True
+    except Exception:  # noqa: BLE001
+        pg_ok = False
+    if pg_ok:
+        import psycopg
+
+        def mk_pg():
+            counter["n"] += 1
+            schema = f"vt_fast_{counter['n']}"
+            with psycopg.connect(pg_url, autocommit=True) as c:
+                c.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+            return Store(database_url=pg_url, pg_schema=schema)
+
+        await exercise(mk_pg, "PostgreSQL")
+    else:
+        print("SKIP PostgreSQL fast command checks (no local PostgreSQL reachable)")
+
+    # Key presence cache follows connect/disconnect.
+    st = Store(os.path.join(tmp, "keys.db"))
+    check("has_user_key is False before connecting", st.has_user_key("42") is False)
+    from cryptography.fernet import Fernet  # noqa: F401
+    st.save_user_key("42", "kid", "{}", "secret-for-test")
+    check("has_user_key is True right after saving a key", st.has_user_key("42") is True)
+    st.delete_user_key("42")
+    check("has_user_key is False right after deleting a key", st.has_user_key("42") is False)
+
+    # Activity debounce.
+    bot_mod._ACTIVITY_PENDING.clear()
+    st.record_user_activity("900", "first", "First")
+    before = st.conn.execute("SELECT interaction_count FROM bot_users WHERE user_id='901'").fetchone()
+    await bot_mod.record_activity_debounced(st, 901, "newbie", "New")
+    row = st.conn.execute("SELECT interaction_count, username FROM bot_users WHERE user_id='901'").fetchone()
+    check("new user's first interaction is recorded immediately", before is None and row is not None
+          and row["interaction_count"] == 1 and row["username"] == "newbie", str(dict(row) if row else None))
+    for _ in range(4):
+        await bot_mod.record_activity_debounced(st, 901, "newbie", "New")
+    row = st.conn.execute("SELECT interaction_count FROM bot_users WHERE user_id='901'").fetchone()
+    check("repeat taps within 60s are buffered instead of writing every tap", row["interaction_count"] == 1,
+          str(row["interaction_count"]))
+    bot_mod.flush_user_activity(st)
+    row = st.conn.execute("SELECT interaction_count FROM bot_users WHERE user_id='901'").fetchone()
+    daily = st.conn.execute("SELECT SUM(interactions) FROM user_daily_activity WHERE user_id='901'").fetchone()[0]
+    check("flush writes the buffered interactions with the full count", row["interaction_count"] == 5 and daily == 5,
+          f"count={row['interaction_count']} daily={daily}")
+    st.close()
+
+
 async def main() -> int:
     test_rules()
     client = TrueMarketsClient(None)
@@ -5010,6 +5276,7 @@ async def main() -> int:
     await test_order_limit_500_and_buy_buttons()
     await test_maker_activity_patience_and_restart_recovery()
     test_daily_volume_200k_migration()
+    await test_fast_commands_incremental_sync_and_caches()
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     print(f"\n==== {passed}/{len(RESULTS)} checks passed ====")
     for n, ok, d in RESULTS:

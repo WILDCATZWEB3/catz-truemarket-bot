@@ -483,7 +483,24 @@ class TrueMarketsClient:
                 break
         return out
 
-    async def list_cefi_trade_reports(self, max_pages: int = 100) -> list[dict]:
+    async def list_orders_filtered(self, statuses: str, venue: str = "cefi", max_pages: int = 10) -> list[dict]:
+        """Orders whose status is in `statuses` (comma-separated), following next_cursor pagination."""
+        out: list[dict] = []
+        cursor = None
+        for _ in range(max_pages):
+            params: dict[str, Any] = {"venue": venue, "limit": 100, "status": statuses}
+            if cursor:
+                params["cursor"] = cursor
+            data = await self._request("GET", "/v1/gateway/orders", auth=True, params=params)
+            if not isinstance(data, dict):
+                break
+            out.extend(data.get("data") or [])
+            cursor = data.get("next_cursor") or (data.get("pagination") or {}).get("next_cursor")
+            if not cursor:
+                break
+        return out
+
+    async def list_cefi_trade_reports(self, max_pages: int = 100, stop=None) -> list[dict]:
         """REPORT_TRADE activity from the CeFi exchange (full history), with liq_flag TAKER/MAKER/SETTER.
 
         `external_id` on each report is the gateway order id. Needs the same bearer token plus the
@@ -506,8 +523,12 @@ class TrueMarketsClient:
                 raise TMError(f"GET /v1/cefi/orders/activity failed: HTTP {resp.status_code}", resp.status_code)
             data = resp.json()
             items = data if isinstance(data, list) else (data.get("data") or [])
-            out.extend(x for x in items if x.get("msg_type", "REPORT_TRADE") == "REPORT_TRADE")
+            page = [x for x in items if x.get("msg_type", "REPORT_TRADE") == "REPORT_TRADE"]
+            out.extend(page)
             if len(items) < 100:
+                break
+            # Incremental sync: activity is newest first, so stop once a whole page is already known.
+            if stop is not None and page and stop(page):
                 break
             skip += 100
         return out

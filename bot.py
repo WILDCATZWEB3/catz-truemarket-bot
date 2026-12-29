@@ -182,10 +182,76 @@ async def guard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
                 for k in list(_TRACKED_UPDATES)[:1000]:
                     _TRACKED_UPDATES.pop(k, None)
         try:
-            store.record_user_activity(user.id, getattr(user, "username", None), getattr(user, "first_name", None))
+            await record_activity_debounced(store, user.id, getattr(user, "username", None),
+                                            getattr(user, "first_name", None))
         except Exception as exc:  # noqa: BLE001
             log.warning("activity tracking failed: %s", type(exc).__name__)
     return allowed
+
+
+ACTIVITY_DEBOUNCE_SEC = 60.0
+# user_id -> {"last_write": monotonic, "count": pending interactions, "username", "first_name", "ts": last seen}
+_ACTIVITY_PENDING: dict[str, dict] = {}
+_ACTIVITY_LOCK = threading.Lock()
+
+
+def _activity_take_due(uid: str, username: str | None, first_name: str | None, now_mono: float) -> dict | None:
+    """Count this interaction. Return the batch to write now, or None if it was buffered."""
+    with _ACTIVITY_LOCK:
+        st = _ACTIVITY_PENDING.get(uid)
+        if st is None:
+            # First interaction from this user in this process: write immediately (new users show up at once).
+            _ACTIVITY_PENDING[uid] = {"last_write": now_mono, "count": 0, "username": None,
+                                      "first_name": None, "ts": None}
+            return {"count": 1, "username": username, "first_name": first_name}
+        st["count"] += 1
+        if username:
+            st["username"] = username
+        if first_name:
+            st["first_name"] = first_name
+        st["ts"] = time.time()
+        if now_mono - st["last_write"] < ACTIVITY_DEBOUNCE_SEC:
+            return None
+        batch = {"count": st["count"], "username": st["username"], "first_name": st["first_name"]}
+        st.update(last_write=now_mono, count=0, username=None, first_name=None)
+        return batch
+
+
+def _activity_write(store: Store, uid: str, batch: dict) -> None:
+    store.record_user_activity(uid, batch.get("username"), batch.get("first_name"), count=int(batch["count"]))
+
+
+async def record_activity_debounced(store: Store, user_id: int | str, username: str | None = None,
+                                   first_name: str | None = None) -> None:
+    """Record a user interaction without a cross-region DB write on every tap.
+
+    The first interaction per user per process is written immediately; later ones are buffered and
+    written (with their full count) at most once per ACTIVITY_DEBOUNCE_SEC, by the periodic flush,
+    before admin analytics is read, or at shutdown. The DB write runs off the event loop.
+    """
+    uid = str(user_id)
+    if not uid or uid in ("0", "None"):
+        return
+    batch = _activity_take_due(uid, username, first_name, time.monotonic())
+    if batch is not None:
+        await asyncio.to_thread(_activity_write, store, uid, batch)
+
+
+def flush_user_activity(store: Store) -> int:
+    """Write all buffered interactions. Returns the number of users flushed."""
+    batches: list[tuple[str, dict]] = []
+    with _ACTIVITY_LOCK:
+        for uid, st in _ACTIVITY_PENDING.items():
+            if st["count"] > 0:
+                batches.append((uid, {"count": st["count"], "username": st["username"],
+                                      "first_name": st["first_name"]}))
+                st.update(count=0, username=None, first_name=None, last_write=time.monotonic())
+    for uid, batch in batches:
+        try:
+            _activity_write(store, uid, batch)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("activity flush failed: %s", type(exc).__name__)
+    return len(batches)
 
 
 def _guard_allowed(store: Store, user, chat) -> bool:
@@ -701,20 +767,34 @@ def timeframe_label(tf: str) -> str:
     return "Today (UTC)" if tf == "today" else "All-time"
 
 
-async def dashboard_stats(engine: Engine, timeframe: str | None = None) -> dict:
-    """Performance stats for the engine's current mode (live and dry-run never mixed)."""
+async def dashboard_stats(engine: Engine, timeframe: str | None = None, refresh: bool = False) -> dict:
+    """Performance stats for the engine's current mode (live and dry-run never mixed).
+
+    Serves the stored fills immediately and refreshes them from the exchange in the background,
+    unless refresh=True (explicit Refresh tap), which waits for a fast incremental sync.
+    """
     if not engine.is_dry:
-        try:
-            await engine.sync_live_fills()
-        except Exception as exc:  # noqa: BLE001
-            log.warning("stats live fill sync failed: %s", type(exc).__name__)
+        if refresh:
+            try:
+                await engine.sync_live_fills(max_age=0)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("stats live fill sync failed: %s", type(exc).__name__)
+        else:
+            engine.request_live_fill_sync(max_age=60)
     mode = engine.mode
-    if timeframe is None:
-        today = engine.store.performance_stats(mode, "today")
-        timeframe = "today" if today["fills"] else "all"
-        st = today if timeframe == "today" else engine.store.performance_stats(mode, "all")
-    else:
-        st = engine.store.performance_stats(mode, timeframe)
+
+    def load() -> dict:
+        if timeframe is None:
+            today = engine.store.performance_stats(mode, "today")
+            tf = "today" if today["fills"] else "all"
+            out = today if tf == "today" else engine.store.performance_stats(mode, "all")
+        else:
+            tf = timeframe
+            out = engine.store.performance_stats(mode, tf)
+        out["mode"] = mode
+        return out
+
+    return await asyncio.to_thread(load)
     st["mode"] = mode
     return st
 
@@ -725,7 +805,7 @@ def stats_keyboard(tf: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(today_lbl, callback_data="stats:today"),
          InlineKeyboardButton(all_lbl, callback_data="stats:all")],
-        [InlineKeyboardButton("🔄 Refresh", callback_data=f"stats:{tf}"),
+        [InlineKeyboardButton("🔄 Refresh", callback_data=f"stats:refresh:{tf}"),
          InlineKeyboardButton("📸 Share P&L Card", callback_data=f"pnlcard:{tf}")],
         [InlineKeyboardButton("🏠 Menu", callback_data="menu")],
     ])
@@ -741,8 +821,8 @@ def pnl_card_keyboard(tf: str) -> InlineKeyboardMarkup:
     ])
 
 
-async def stats_text(engine: Engine, timeframe: str | None = None) -> tuple[str, str]:
-    st = await dashboard_stats(engine, timeframe)
+async def stats_text(engine: Engine, timeframe: str | None = None, refresh: bool = False) -> tuple[str, str]:
+    st = await dashboard_stats(engine, timeframe, refresh=refresh)
     tf = st["timeframe"]
     lines = [f"<b>📊 Stats · {timeframe_label(tf)}</b> · {mode_tag(engine)}", ""]
     if not st["fills"]:
@@ -793,10 +873,15 @@ async def send_pnl_card(update: Update, engine: Engine, timeframe: str | None = 
                           filename=f"pnl-card-{tf}.png")
 
 
-async def volume_text(engine: Engine) -> str:
+async def volume_text(engine: Engine, refresh: bool = False) -> str:
     synced = True
     if not engine.is_dry:
-        synced = await engine.sync_live_fills()
+        if refresh:
+            synced = await engine.sync_live_fills(max_age=0)
+        else:
+            engine.request_live_fill_sync(max_age=60)
+            # Stored fills are shown right away; only flag a warning if the last background sync failed.
+            synced = bool(engine._sync_ok) or not engine._sync_at
     import datetime
     today_start = datetime.datetime.now(datetime.timezone.utc).replace(
         hour=0, minute=0, second=0, microsecond=0
@@ -834,9 +919,11 @@ async def volume_text(engine: Engine) -> str:
 
     cur_mode = engine.mode
     other_mode = "live" if cur_mode == "dry" else "dry"
-    cur = summarize(cur_mode)
-    other = summarize(other_mode)
-    lim = engine.limits()
+
+    def load():
+        return summarize(cur_mode), summarize(other_mode), engine.limits()
+
+    cur, other, lim = await asyncio.to_thread(load)
 
     lines = [
         f"<b>📊 Total Volume</b> · {mode_tag(engine)}",
@@ -1775,8 +1862,9 @@ def referrals_analytics_lines(store: Store) -> list[str]:
     return lines
 
 
-def analytics_text(store: Store, view: str = "overview") -> str:
-    a = store.user_analytics()
+async def analytics_text(store: Store, view: str = "overview") -> str:
+    await asyncio.to_thread(flush_user_activity, store)
+    a = await asyncio.to_thread(store.user_analytics)
     now = a["now"]
     stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     lines = [f"📈 <b>User Analytics</b> · <i>admin only</i>", f"<i>{stamp}</i>", ""]
@@ -1858,7 +1946,7 @@ async def cmd_analytics(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if view not in ANALYTICS_VIEWS:
         await reply(update, "Usage: /analytics [daily|weekly|monthly]", analytics_keyboard("overview"))
         return
-    await reply(update, analytics_text(store, view), analytics_keyboard(view))
+    await reply(update, await analytics_text(store, view), analytics_keyboard(view))
 
 
 # ---------------- deposit ----------------
@@ -2779,14 +2867,14 @@ def execution_keyboard(tf: str) -> InlineKeyboardMarkup:
             InlineKeyboardButton(f"All-Time{' ✓' if cur == 'all' else ''}", callback_data="exec:all"),
         ],
         [
-            InlineKeyboardButton("🔄 Refresh", callback_data=f"exec:{cur}"),
+            InlineKeyboardButton("🔄 Refresh", callback_data=f"exec:refresh:{cur}"),
             InlineKeyboardButton("📄 Export CSV", callback_data="export:live"),
         ],
         [InlineKeyboardButton("🏠 Menu", callback_data="menu")],
     ])
 
 
-async def execution_view(engine: Engine, timeframe: str = "all") -> tuple[str, InlineKeyboardMarkup]:
+async def execution_view(engine: Engine, timeframe: str = "all", refresh: bool = False) -> tuple[str, InlineKeyboardMarkup]:
     tf = (timeframe or "all").strip().lower()
     if tf in ("day", "daily", "24h", "1d"):
         tf = "today"
@@ -2796,12 +2884,15 @@ async def execution_view(engine: Engine, timeframe: str = "all") -> tuple[str, I
         tf = "all"
 
     if not engine.is_dry and engine.client.has_key:
-        try:
-            await engine.sync_live_fills(max_age=20)
-        except Exception:  # noqa: BLE001
-            pass
+        if refresh:
+            try:
+                await engine.sync_live_fills(max_age=0)
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            engine.request_live_fill_sync(max_age=60)
 
-    t = engine.store.execution_telemetry(mode="live", timeframe=tf)
+    t = await asyncio.to_thread(engine.store.execution_telemetry, mode="live", timeframe=tf)
     tf_label = {"today": "Today (UTC)", "7d": "Last 7 Days", "all": "All-Time"}[tf]
     lines = [
         f"<b>🎯 Execution Quality Telemetry</b> · <b>{tf_label}</b>",
@@ -2811,7 +2902,7 @@ async def execution_view(engine: Engine, timeframe: str = "all") -> tuple[str, I
 
     if t["total_fills"] == 0:
         lines.append("No live fills recorded for this timeframe yet.")
-        dry_t = engine.store.execution_telemetry(mode="dry", timeframe=tf)
+        dry_t = await asyncio.to_thread(engine.store.execution_telemetry, mode="dry", timeframe=tf)
         if dry_t["total_fills"] > 0:
             dr_rate = f"{dry_t['maker_fill_rate_pct']:.1f}%" if dry_t["maker_fill_rate_pct"] is not None else "n/a"
             dr_sp = f"{dry_t['avg_spread_captured_bps']:+.2f} bps" if dry_t["avg_spread_captured_bps"] is not None else "n/a"
@@ -2854,6 +2945,8 @@ async def cmd_execution(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ---------------- /export (One-Tap CSV Trade Export) ----------------
 def export_view(engine: Engine) -> tuple[str, InlineKeyboardMarkup]:
+    if not engine.is_dry and engine.client.has_key:
+        engine.request_live_fill_sync(max_age=60)
     counts = engine.store.export_trade_counts()
     text = (
         f"<b>📄 CSV Trade Export</b> · {mode_tag(engine)}\n\n"
@@ -2879,11 +2972,8 @@ async def send_export_csv(update: Update, engine: Engine, scope: str = "live") -
     if sc not in ("live", "all", "30d"):
         sc = "live"
     if sc in ("live", "all", "30d") and not engine.is_dry and engine.client.has_key:
-        try:
-            await engine.sync_live_fills(max_age=20)
-        except Exception:  # noqa: BLE001
-            pass
-    csv_bytes, count, filename = engine.store.export_trades_csv(scope=sc)
+        engine.request_live_fill_sync(max_age=60)
+    csv_bytes, count, filename = await asyncio.to_thread(engine.store.export_trades_csv, scope=sc)
     labels = {"live": "Live Trades", "all": "All Trades", "30d": "Last 30 Days"}
     if count == 0:
         _, kb = export_view(engine)
@@ -3416,8 +3506,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif data == "volume":
             await reply(update, await volume_text(engine), menu)
         elif data == "stats" or data.startswith("stats:"):
-            tf = normalize_timeframe(data.split(":", 1)[1]) if ":" in data else None
-            text, tf = await stats_text(engine, tf)
+            raw = data.split(":", 1)[1] if ":" in data else ""
+            refresh = raw.startswith("refresh:")
+            if refresh:
+                raw = raw.split(":", 1)[1]
+            tf = normalize_timeframe(raw) if raw else None
+            text, tf = await stats_text(engine, tf, refresh=refresh)
             await reply(update, text, stats_keyboard(tf))
         elif data == "referral:refresh":
             context.user_data["awaiting_referral_code"] = False
@@ -3461,7 +3555,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             view = data.split(":", 1)[1] if ":" in data else "overview"
             if view not in ANALYTICS_VIEWS:
                 view = "overview"  # refresh and anything unknown show the overview
-            await reply(update, analytics_text(store, view), analytics_keyboard(view))
+            await reply(update, await analytics_text(store, view), analytics_keyboard(view))
         elif data == "limits":
             await reply(update, limits_text(engine), menu)
         elif data == "autostatus":
@@ -3492,7 +3586,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await reply(update, text, kb)
         elif data.startswith("exec:"):
             tf = data.split(":", 1)[1] if ":" in data else "all"
-            text, kb = await execution_view(engine, tf)
+            refresh = tf.startswith("refresh:")
+            if refresh:
+                tf = tf.split(":", 1)[1] or "all"
+            text, kb = await execution_view(engine, tf, refresh=refresh)
             await reply(update, text, kb)
         elif data.startswith("export:"):
             act = data.split(":", 1)[1] if ":" in data else "menu"
@@ -3912,6 +4009,15 @@ async def restore_persisted_state(application: Application) -> dict:
     return results
 
 
+async def _activity_flush_loop(store: Store) -> None:
+    while True:
+        await asyncio.sleep(ACTIVITY_DEBOUNCE_SEC)
+        try:
+            await asyncio.to_thread(flush_user_activity, store)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("activity flush failed: %s", type(exc).__name__)
+
+
 async def graceful_shutdown(application: Application, timeout: float = 10.0) -> dict:
     """Clean SIGTERM/SIGINT shutdown: stop active loops (preserving state), cancel open orders, flush & close."""
     if application.bot_data.get("coordinate_deployments") and not application.bot_data.get("deployment_lock"):
@@ -3982,6 +4088,10 @@ async def _graceful_shutdown(application: Application, timeout: float = 10.0) ->
     store: Store | None = application.bot_data.get("store")
     if store is not None:
         try:
+            flush_user_activity(store)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
             store.close()
         except Exception:  # noqa: BLE001
             pass
@@ -4029,12 +4139,11 @@ def build_app(token: str, engine: Engine, store: Store) -> Application:
         except Exception as exc:  # noqa: BLE001
             log.warning("availability check failed: %s", type(exc).__name__)
         engine.client.start_bbo_stream()
+        application.bot_data["activity_flush_task"] = asyncio.create_task(_activity_flush_loop(store))
         if not engine.is_dry:
-            # Rebuild live volume / Arena points from True Markets right away (DB is wiped on redeploy).
-            try:
-                await engine.sync_live_fills()
-            except Exception as exc:  # noqa: BLE001
-                log.warning("startup live fill sync failed: %s", type(exc).__name__)
+            # Rebuild live volume / Arena points from True Markets in the background so polling
+            # starts right away; views serve stored fills meanwhile.
+            engine.request_live_fill_sync(max_age=0)
         try:
             from telegram import BotCommand
             await application.bot.set_my_commands([

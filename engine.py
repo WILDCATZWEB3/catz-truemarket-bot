@@ -235,6 +235,13 @@ class Engine:
         self._sync_at = 0.0
         self._sync_ok = False
         self._sync_lock = asyncio.Lock()
+        self._sync_bg_task: asyncio.Task | None = None
+        # Incremental sync state (in memory; a restart starts with one full sync).
+        self._sync_full_at = 0.0
+        self._sync_sigs: dict[str, tuple] = {}        # exchange order id -> last seen signature
+        self._sync_reports: dict[str, list[dict]] = {}  # exchange order id -> all trade reports seen
+        self._sync_report_keys: set[str] = set()
+        self._sync_local_open: set[str] = set()       # local live orders that were not final last sync
         self.jobs: dict[str, AutoJob] = {}
         self.kill_switch = store.get_setting("kill_switch") == "1"
         self._paper_lock = asyncio.Lock()
@@ -553,6 +560,34 @@ class Engine:
             self._sync_ok = ok
             return ok
 
+    def request_live_fill_sync(self, max_age: float = 60.0) -> bool:
+        """Refresh fills in the background for read-only views. Never blocks the caller.
+
+        Deduplicated: at most one background sync per engine at a time, and nothing is started
+        when the last successful sync is younger than max_age. Returns True if a task was started.
+        """
+        if self.is_dry or not self.client.has_key:
+            return False
+        if max_age > 0 and self._sync_ok and time.time() - self._sync_at < max_age:
+            return False
+        task = self._sync_bg_task
+        if task is not None and not task.done():
+            return False
+        if self._sync_lock.locked():
+            return False
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        self._sync_bg_task = loop.create_task(self._background_live_fill_sync(max_age))
+        return True
+
+    async def _background_live_fill_sync(self, max_age: float) -> None:
+        try:
+            await self.sync_live_fills(max_age=max_age)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("background live fill sync failed: %s", type(exc).__name__)
+
     def _adopt_history_if_needed(self) -> None:
         adopt = getattr(self.store, "adopt_history_from_same_key", None)
         if not callable(adopt):
@@ -565,10 +600,47 @@ class Engine:
         except Exception as exc:  # noqa: BLE001
             log.warning("history adoption skipped: %s", exc)
 
+    FULL_SYNC_INTERVAL = 900.0  # periodic full backfill between incremental syncs
+    _OPEN_STATUSES = "active,pending,cancel_pending"
+
+    @staticmethod
+    def _order_sig(d: dict) -> tuple:
+        return (str(d.get("status") or ""), str(d.get("executed_qty") or ""), str(d.get("updated_at") or ""),
+                str(d.get("executed_vwap") or ""), str(d.get("fee") or ""))
+
+    @staticmethod
+    def _report_key(t: dict) -> str:
+        return "|".join(str(t.get(k) or "") for k in ("match_id", "external_id", "trade_qty", "trade_price"))
+
+    def _supports_incremental_sync(self) -> bool:
+        return all(callable(getattr(self.client, n, None))
+                   for n in ("list_orders_filtered", "list_cefi_trade_reports", "get_order"))
+
+    def _local_open_live_ids(self) -> set[str]:
+        out: set[str] = set()
+        try:
+            for o in self.store.list_orders_for_sync():
+                if o.get("mode") == "live" and str(o.get("status") or "") not in FINAL:
+                    out.add(str(o["id"]))
+        except Exception as exc:  # noqa: BLE001
+            log.debug("local open order scan failed: %s", exc)
+        return out
+
     async def _sync_live_fills_now(self) -> bool:
         # Adoption is a synchronous DB write; keep it off the event loop and run it
         # even when the exchange order list cannot be fetched.
+        t_start = time.monotonic()
         await asyncio.to_thread(self._adopt_history_if_needed)
+        incremental = (self._supports_incremental_sync() and self._sync_full_at > 0
+                       and time.time() - self._sync_full_at < self.FULL_SYNC_INTERVAL)
+        if incremental:
+            try:
+                return await self._sync_live_fills_incremental(t_start)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("incremental live fill sync failed (%s); running a full sync", exc)
+        return await self._sync_live_fills_full(t_start)
+
+    async def _sync_live_fills_full(self, t_start: float) -> bool:
         try:
             remote = await self.client.list_all_orders(venue="cefi")
         except Exception as exc:  # noqa: BLE001
@@ -576,6 +648,7 @@ class Engine:
             return False
         trades_by_order: dict[str, list[dict]] = {}
         seen_trades: set[str] = set()
+        reports_ok = True
         try:
             for t in await self.client.list_cefi_trade_reports():
                 ext = t.get("external_id")
@@ -587,8 +660,130 @@ class Engine:
                 seen_trades.add(key)
                 trades_by_order.setdefault(str(ext), []).append(t)
         except Exception as exc:  # noqa: BLE001
+            reports_ok = False
             log.warning("cefi trade report sync failed (liquidity falls back to taker): %s", exc)
-        return await asyncio.to_thread(self._apply_live_fill_sync, remote, trades_by_order)
+        ok = await asyncio.to_thread(self._apply_live_fill_sync, remote, trades_by_order)
+        if ok and reports_ok and self._supports_incremental_sync():
+            self._sync_sigs = {str(d.get("order_id") or d.get("id")): self._order_sig(d)
+                               for d in remote if (d.get("order_id") or d.get("id"))}
+            self._sync_reports = {k: list(v) for k, v in trades_by_order.items()}
+            self._sync_report_keys = {self._report_key(t) for v in trades_by_order.values() for t in v}
+            self._sync_local_open = await asyncio.to_thread(self._local_open_live_ids)
+            self._sync_full_at = time.time()
+        log.info("live fill sync (full) finished in %.2fs incl. exchange fetch (%d exchange orders)",
+                 time.monotonic() - t_start, len(remote))
+        return ok
+
+    async def _sync_live_fills_incremental(self, t_start: float) -> bool:
+        """Fetch only new trade reports, open orders and orders that were open locally.
+
+        Trade activity is newest first, so paging stops at the first page whose reports were all
+        seen before. Orders that filled, partially filled or changed show up either in the new
+        reports, in the exchange's open-order list, or among the orders that were still open
+        locally after the previous sync (those are re-read individually). A full sync runs at
+        startup and every FULL_SYNC_INTERVAL seconds as a backfill.
+        """
+        known = self._sync_report_keys
+
+        def page_known(page: list[dict]) -> bool:
+            return all(self._report_key(t) in known for t in page)
+
+        try:
+            reports = await self.client.list_cefi_trade_reports(stop=page_known)
+        except TypeError:
+            reports = await self.client.list_cefi_trade_reports()
+        new_reports: list[dict] = []
+        for t in reports:
+            if not t.get("external_id"):
+                continue
+            k = self._report_key(t)
+            if k in known:
+                continue
+            new_reports.append(t)
+
+        open_remote = await self.client.list_orders_filtered(self._OPEN_STATUSES, venue="cefi")
+        fetched: dict[str, dict] = {}
+        for d in open_remote:
+            oid = d.get("order_id") or d.get("id")
+            if oid:
+                fetched[str(oid)] = d
+
+        local_open = await asyncio.to_thread(self._local_open_live_ids)
+        wanted: set[str] = set()
+        for t in new_reports:
+            wanted.add(str(t.get("external_id")))
+        # Orders that were open locally (or on the exchange) last time and are no longer open now.
+        for oid in (local_open | self._sync_local_open):
+            if oid not in fetched:
+                wanted.add(oid)
+        for oid, d in fetched.items():
+            prev = self._sync_sigs.get(oid)
+            if prev is None or prev != self._order_sig(d):
+                wanted.add(oid)
+        lookups = [oid for oid in wanted if oid not in fetched]
+        if len(lookups) > 60:
+            raise RuntimeError(f"{len(lookups)} orders need individual reads")
+        for oid in lookups:
+            try:
+                d = await self.client.get_order(oid)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("incremental sync: order %s lookup failed: %s", oid, exc)
+                continue
+            if isinstance(d, dict):
+                d = d.get("data") if isinstance(d.get("data"), dict) else d
+                if not (d.get("order_id") or d.get("id")):
+                    d = {**d, "order_id": oid}
+                fetched[oid] = d
+
+        changed: list[dict] = []
+        for oid in wanted:
+            d = fetched.get(oid)
+            if d is None:
+                continue
+            changed.append(d)
+
+        # Merge new reports into the cached full report history so maker/taker splits stay complete.
+        merged = {k: list(v) for k, v in self._sync_reports.items()}
+        added_keys: set[str] = set()
+        touched_by_report: set[str] = set()
+        for t in new_reports:
+            ext = str(t.get("external_id"))
+            k = self._report_key(t)
+            if k in added_keys:
+                continue
+            added_keys.add(k)
+            merged.setdefault(ext, []).append(t)
+            touched_by_report.add(ext)
+        for oid in touched_by_report:
+            if oid not in wanted and oid in fetched:
+                changed.append(fetched[oid])
+            elif oid not in wanted:
+                # Report for an order we could not read: look it up.
+                try:
+                    d = await self.client.get_order(oid)
+                    if isinstance(d, dict):
+                        d = d.get("data") if isinstance(d.get("data"), dict) else d
+                        changed.append({**d, "order_id": d.get("order_id") or d.get("id") or oid})
+                except Exception:  # noqa: BLE001
+                    pass
+        reports_for_apply = {str(d.get("order_id") or d.get("id")): merged.get(str(d.get("order_id") or d.get("id")), [])
+                             for d in changed}
+        reports_for_apply = {k: v for k, v in reports_for_apply.items() if v}
+
+        ok = await asyncio.to_thread(self._apply_live_fill_sync, changed, reports_for_apply)
+        missing = [oid for oid in wanted if oid not in fetched]
+        if missing:
+            # Could not read some changed orders: do a full backfill on the next sync.
+            self._sync_full_at = 0.0
+        if ok:
+            for oid, d in fetched.items():
+                self._sync_sigs[oid] = self._order_sig(d)
+            self._sync_reports = merged
+            self._sync_report_keys = known | added_keys
+            self._sync_local_open = await asyncio.to_thread(self._local_open_live_ids)
+        log.info("live fill sync (incremental) finished in %.2fs (%d changed orders, %d new trade reports, %d lookups)",
+                 time.monotonic() - t_start, len(changed), len(new_reports), len(lookups))
+        return ok
 
     def _apply_live_fill_sync(self, remote: list, trades_by_order: dict[str, list[dict]]) -> bool:
         """Apply fetched exchange fills to local storage. Runs in a worker thread.

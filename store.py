@@ -726,6 +726,12 @@ class Store:
         pg_connect_fn=None,
     ):
         self._lock = threading.RLock()
+        # In-memory TTL cache for hot read-only settings and key presence. Every write through
+        # set_setting / save_user_key / delete_user_key updates or drops the cached value, so a
+        # change is visible immediately; the TTL only bounds staleness from outside writers.
+        self._settings_cache: dict[str, tuple[float, str | None]] = {}
+        self._settings_cache_ttl = 60.0
+        self._key_cache: dict[str, tuple[float, bool]] = {}
         url = (database_url or "").strip()
         if not url and path is not None and str(path).startswith(("postgres://", "postgresql://")):
             url = str(path).strip()
@@ -880,15 +886,38 @@ class Store:
 
     # settings (global, or prefixed by UserStore)
     def get_setting(self, key: str, default: str | None = None) -> str | None:
+        now = time.monotonic()
         with self._lock:
+            hit = self._settings_cache.get(key)
+            if hit is not None and now - hit[0] < self._settings_cache_ttl:
+                return hit[1] if hit[1] is not None else default
             row = self.conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
-        return row["value"] if row else default
+            val = row["value"] if row else None
+            self._settings_cache[key] = (now, val)
+        return val if val is not None else default
 
     def set_setting(self, key: str, value: str) -> None:
+        value = str(value)
+        now = time.monotonic()
         with self._lock:
+            hit = self._settings_cache.get(key)
+            if hit is not None and hit[1] == value and now - hit[0] < self._settings_cache_ttl:
+                # Same value we recently read or wrote: skip the cross-region write + commit.
+                return
+            if hit is None or now - hit[0] >= self._settings_cache_ttl:
+                row = self.conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+                if row is not None and row["value"] == value:
+                    self._settings_cache[key] = (now, value)
+                    return
             self.conn.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                              (key, str(value)))
+                              (key, value))
             self.conn.commit()
+            self._settings_cache[key] = (time.monotonic(), value)
+
+    def invalidate_settings_cache(self) -> None:
+        with self._lock:
+            self._settings_cache.clear()
+            self._key_cache.clear()
 
     # encrypted per-user API keys
     def save_user_key(self, user_id: int | str, key_id: str, raw_json: str, secret: str) -> None:
@@ -901,6 +930,7 @@ class Store:
                 "ON CONFLICT(user_id) DO UPDATE SET key_id=excluded.key_id, encrypted_key=excluded.encrypted_key, updated_at=excluded.updated_at",
                 (uid, str(key_id), token, now, now))
             self.conn.commit()
+            self._key_cache[uid] = (time.monotonic(), True)
 
     def load_user_key(self, user_id: int | str, secret: str,
                       fallback_secret: str | None = None) -> tuple[str, str] | None:
@@ -930,8 +960,14 @@ class Store:
             return None
 
     def has_user_key(self, user_id: int | str) -> bool:
+        uid = str(user_id)
+        now = time.monotonic()
         with self._lock:
-            row = self.conn.execute("SELECT 1 FROM users WHERE user_id=?", (str(user_id),)).fetchone()
+            hit = self._key_cache.get(uid)
+            if hit is not None and now - hit[0] < self._settings_cache_ttl:
+                return hit[1]
+            row = self.conn.execute("SELECT 1 FROM users WHERE user_id=?", (uid,)).fetchone()
+            self._key_cache[uid] = (now, row is not None)
         return row is not None
 
     def get_user_key_meta(self, user_id: int | str) -> dict | None:
@@ -956,6 +992,7 @@ class Store:
         with self._lock:
             cur = self.conn.execute("DELETE FROM users WHERE user_id=?", (str(user_id),))
             self.conn.commit()
+            self._key_cache[str(user_id)] = (time.monotonic(), False)
             return cur.rowcount > 0
 
     # persisted auto loops
@@ -1285,8 +1322,9 @@ class Store:
 
     # ---------------- admin analytics ----------------
     def record_user_activity(self, user_id: int | str, username: str | None = None,
-                             first_name: str | None = None, ts: float | None = None) -> None:
-        """Record one interaction. Fast upsert; safe to call on every update."""
+                             first_name: str | None = None, ts: float | None = None, count: int = 1) -> None:
+        """Record `count` interactions. Fast upsert; safe to call on every update."""
+        count = max(1, int(count))
         uid = str(user_id)
         if not uid or uid in ("0", "None"):
             return
@@ -1297,17 +1335,17 @@ class Store:
         with self._lock:
             self.conn.execute(
                 "INSERT INTO bot_users(user_id, username, first_name, first_seen, last_seen, interaction_count) "
-                "VALUES(?,?,?,?,?,1) ON CONFLICT(user_id) DO UPDATE SET "
+                "VALUES(?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET "
                 "username=COALESCE(excluded.username, bot_users.username), "
                 "first_name=COALESCE(excluded.first_name, bot_users.first_name), "
                 "first_seen=MIN(bot_users.first_seen, excluded.first_seen), "
                 "last_seen=MAX(bot_users.last_seen, excluded.last_seen), "
-                "interaction_count=bot_users.interaction_count+1",
-                (uid, uname, fname, now, now))
+                "interaction_count=bot_users.interaction_count+?",
+                (uid, uname, fname, now, now, count, count))
             self.conn.execute(
-                "INSERT INTO user_daily_activity(user_id, day, interactions) VALUES(?,?,1) "
-                "ON CONFLICT(user_id, day) DO UPDATE SET interactions=user_daily_activity.interactions+1",
-                (uid, day))
+                "INSERT INTO user_daily_activity(user_id, day, interactions) VALUES(?,?,?) "
+                "ON CONFLICT(user_id, day) DO UPDATE SET interactions=user_daily_activity.interactions+?",
+                (uid, day, count, count))
             self.conn.commit()
 
     def _backfill_user_activity(self) -> None:
